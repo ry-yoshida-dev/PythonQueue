@@ -7,6 +7,7 @@ from .order import JobOrder
 from .progress import JobProgress
 from .query import JobQuery
 from .state import JobState
+from .text import to_storable
 
 __all__ = [
     "MAX_DELAY_SECONDS",
@@ -21,4 +22,5 @@ __all__ = [
     "JobProgress",
     "JobQuery",
     "JobState",
+    "to_storable",
 ]

@@ -8,13 +8,15 @@ lets a web server show, submit, cancel and reprioritize jobs and stream their ch
 
 | Feature | Behavior |
 | --- | --- |
-| Priorities | Highest priority first, then submission order. |
+| Priorities | Highest priority first, then submission order. Resources a waiting job needs are kept for it, so smaller jobs cannot overtake it by taking them. |
 | Preemption | A job may interrupt preemptible jobs of lower priority. The interrupted jobs resume from the payload they last stored. |
 | Resources | Named resources with limited units (e.g. `{"database": 4}`) cap how many jobs that need them run at once. |
-| Cancellation | Queued jobs end at once. Running tasks stop at their next `is_stop_requested` check. Cancelled jobs are not retried. |
-| Retries | Retries with exponential backoff, configured per task. Jobs can also be delayed. |
+| Cancellation | Queued jobs end at once. Running tasks stop at their next `is_stop_requested` check. Cancelled jobs are not retried, not even after a restart. |
+| Retries | Retries with exponential backoff, configured per task. Failed and cancelled jobs can be retried by hand. Jobs can also be delayed. |
+| Time limits | A run over the time limit of its task is asked to stop, and fails. |
 | Progress and partial results | Tasks report progress, which listeners and the store see, and can send partial results to the submitter. |
-| Stores | `MemoryJobStore`, or `SqliteJobStore` for persistence. Other stores implement `JobStore`. A store serves one queue at a time, even across processes. |
+| Stores | `MemoryJobStore`, or `SqliteJobStore` for persistence. Other stores implement `JobStore`. A store serves one queue at a time; `SqliteJobStore` locks its file, so a second process cannot open it. |
+| Retention | Finished jobs are kept until `purge`, or deleted after `retention_seconds`. |
 | Events | Listeners receive every change in order, on the thread or asyncio loop their `Dispatcher` chooses. |
 
 ## Installation
@@ -34,8 +36,7 @@ example below renders a report while holding the only printer.
 ```python
 from pydantic import BaseModel
 
-from python_queue import JobContext, JobQueue, RetryPolicy, Serializer, SqliteJobStore, Task
-from python_queue.serialization.serializers.pydantic import PydanticSerializer
+from python_queue import JobContext, JobQueue, PydanticSerializer, RetryPolicy, Serializer, SqliteJobStore, Task
 
 
 class Report(BaseModel):
@@ -80,19 +81,39 @@ with SqliteJobStore("jobs.db") as store, JobQueue(store, worker_count=4, resourc
     print(handle.result())  # annual.pdf
 ```
 
-To serve the queue, include the router in a FastAPI application. It has no authentication of its own, so pass the
+Leaving the `with` block interrupts running jobs and keeps queued ones for the next start. Call
+`queue.wait_until_idle()` first to let them finish.
+
+To serve the queue, run it for the lifetime of a FastAPI application and include the router. Use a single server
+process, as the store serves one queue. The router has no authentication of its own, so pass the
 application's through `dependencies`, which also guard the event WebSocket. The routes are listed in the docstring of
 [JobApi](src/python_queue/web/job_api.py).
 
 ```python
-from fastapi import Depends, FastAPI
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
+from fastapi import Depends, FastAPI
+from fastapi.security import HTTPBearer
+
+from python_queue import JobQueue, SqliteJobStore
 from python_queue.web import JobApi
 
-app = FastAPI()
+store = SqliteJobStore("jobs.db")
+queue = JobQueue(store, worker_count=4, resources={"printer": 1})
+queue.register(RenderReport())
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    with store, queue:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
 app.include_router(
     JobApi(queue, submittable_task_names={"render-report"}).router,
     prefix="/queue",
-    dependencies=[Depends(require_user)],
+    dependencies=[Depends(HTTPBearer())],  # replace with a check of the token
 )
 ```

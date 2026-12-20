@@ -22,6 +22,8 @@ class TaskBinding:
         Units of each resource a job holds while running.
     retry_policy : RetryPolicy
         When a failed job runs again.
+    time_limit_seconds : float | None
+        Longest run before the job is asked to stop; no limit when ``None``.
     task_identity : int
         ``id`` of the task instance, to tell apart tasks of the same name.
     run : Callable[[str, JobRuntime], str]
@@ -33,6 +35,7 @@ class TaskBinding:
     name: str
     resources: Mapping[str, int]
     retry_policy: RetryPolicy
+    time_limit_seconds: float | None
     task_identity: int
     run: Callable[[str, JobRuntime], str]
     validate_payload: Callable[[str], None]
@@ -64,7 +67,7 @@ class TaskBinding:
         Raises
         ------
         ValueError
-            If the name is empty or a resource unit count is not positive.
+            If the name is empty, or a resource unit count or the time limit is not positive.
         """
         name: str = task.name
         if not name:
@@ -73,6 +76,9 @@ class TaskBinding:
         for resource, units in resources.items():
             if units < 1:
                 raise ValueError(f"Task {name!r} must hold at least 1 unit of {resource!r}, got {units}.")
+        time_limit_seconds: float | None = task.time_limit_seconds
+        if time_limit_seconds is not None and not time_limit_seconds > 0:
+            raise ValueError(f"Task {name!r} must have a positive time limit, got {time_limit_seconds}.")
         dispatcher: Dispatcher = partial_dispatcher or InlineDispatcher()
 
         def run(payload_text: str, runtime: JobRuntime) -> str:
@@ -92,6 +98,7 @@ class TaskBinding:
             name=name,
             resources=MappingProxyType(resources),
             retry_policy=task.retry_policy,
+            time_limit_seconds=time_limit_seconds,
             task_identity=id(task),
             run=run,
             validate_payload=validate_payload,

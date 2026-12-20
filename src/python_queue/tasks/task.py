@@ -76,6 +76,21 @@ class Task[PayloadT, ResultT, PartialT](ABC):
         """
         return RetryPolicy()
 
+    @property
+    def time_limit_seconds(self) -> float | None:
+        """
+        Longest time one run may take; no limit by default.
+
+        A run over the limit is asked to stop like a cancelled one, and fails with ``TimeoutError`` once the task saw
+        the request; the retry policy then applies. A task that never checks for stop requests is not stopped.
+
+        Returns
+        -------
+        float | None
+            Positive seconds, or ``None`` for no limit.
+        """
+        return None
+
     @abstractmethod
     def run(self, payload: PayloadT, context: JobContext[PayloadT, PartialT]) -> ResultT:
         """

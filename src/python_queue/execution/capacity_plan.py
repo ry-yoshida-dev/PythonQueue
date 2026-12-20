@@ -10,7 +10,9 @@ class CapacityPlan:
     Shares workers and resources among ready jobs during one scheduling pass.
 
     The queue offers its ready jobs in run order. Each one starts, waits for capacity that stopping jobs will free, or
-    interrupts jobs of lower priority. Capacity a job waits for is reserved, so that no later job takes it first.
+    interrupts jobs of lower priority. Capacity a job waits for is reserved, so that no later job takes it first. Units
+    of resources are reserved even while too few can be freed: otherwise small jobs could take each unit that becomes
+    free, and a job that needs several would never start.
 
     Not thread-safe: the queue uses it under its lock.
     """
@@ -85,7 +87,8 @@ class CapacityPlan:
         """
         Reserve capacity for a job that cannot start now, interrupting jobs of lower priority if that is needed.
 
-        Nothing is interrupted or reserved when even that would not make room.
+        Nothing is interrupted when even that would not make room; the units are then reserved, but no worker, as one
+        becomes free with the units.
 
         Parameters
         ----------
@@ -101,6 +104,7 @@ class CapacityPlan:
                 break
             chosen.append(candidate)
         if not self._is_spare(required, chosen):
+            self._take_units(required)
             return
         # Keep every job that turns out not to be needed, the most important ones first.
         for job in reversed(chosen.copy()):
@@ -122,6 +126,9 @@ class CapacityPlan:
 
     def _take(self, required: Mapping[str, int]) -> None:
         self._spare_worker_count -= 1
+        self._take_units(required)
+
+    def _take_units(self, required: Mapping[str, int]) -> None:
         for name, units in required.items():
             self._spare_units[name] -= units
 

@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from .limits import MAX_STORED_INTEGER
+
 
 @dataclass(frozen=True)
 class JobProgress:
@@ -18,7 +20,8 @@ class JobProgress:
     Raises
     ------
     ValueError
-        If ``completed`` or ``total`` is negative, or ``completed`` exceeds ``total``.
+        If ``completed`` or ``total`` is negative or too large to store, ``completed`` exceeds ``total``, or
+        ``message`` cannot be written as UTF-8.
     """
 
     completed: int = 0
@@ -26,11 +29,14 @@ class JobProgress:
     message: str = ""
 
     def __post_init__(self) -> None:
-        """Validate the counts."""
+        """Validate the counts and the message."""
         if self.completed < 0:
             raise ValueError(f"completed must not be negative, got {self.completed}.")
         if self.total is not None and not 0 <= self.completed <= self.total:
             raise ValueError(f"completed must lie in [0, total], got {self.completed} of {self.total}.")
+        if max(self.completed, self.total or 0) > MAX_STORED_INTEGER:
+            raise ValueError(f"completed and total must not exceed {MAX_STORED_INTEGER}.")
+        _ = self.message.encode()
 
     @property
     def fraction(self) -> float | None:

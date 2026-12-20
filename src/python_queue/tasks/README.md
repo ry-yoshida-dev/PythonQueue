@@ -9,7 +9,7 @@ progress, payload replacement and partial results.
 
 | Component | Description |
 | --- | --- |
-| [task.py](task.py) | `Task`, the abstract kind of work with its serializers, resources and retry policy. |
+| [task.py](task.py) | `Task`, the abstract kind of work with its serializers, resources, retry policy and time limit. |
 | [context.py](context.py) | `JobContext`, the typed view of a running job handed to `Task.run`. |
 | [runtime.py](runtime.py) | `JobRuntime`, what the queue offers a running job, behind `JobContext`. |
 | [retry_policy.py](retry_policy.py) | `RetryPolicy`, when a failed job runs again and after which delay. |

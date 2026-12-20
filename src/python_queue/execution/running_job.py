@@ -1,3 +1,4 @@
+import time
 from collections.abc import Callable
 
 from ..dispatch import Dispatcher
@@ -40,7 +41,11 @@ class RunningJob(JobRuntime):
         """
         self.job: Job = job
         self.binding: TaskBinding = binding
-        self.last_saved_at: float = 0.0
+        started_at: float = time.monotonic()
+        self.last_saved_at: float = started_at
+        self.deadline: float | None = (
+            None if binding.time_limit_seconds is None else started_at + binding.time_limit_seconds
+        )
         self._on_progress: Callable[[RunningJob, JobProgress], None] = on_progress
         self._on_payload_replaced: Callable[[RunningJob, str], None] = on_payload_replaced
         self._on_delivery: Callable[[Callable[[], None], Dispatcher], None] = on_delivery
@@ -112,14 +117,14 @@ class RunningJob(JobRuntime):
 
     def request_stop(self, reason: StopReason) -> None:
         """
-        Ask the task to return early; a cancel replaces an interrupt, never the reverse.
+        Ask the task to return early; a cancel replaces any other reason, else the first one stays.
 
         Parameters
         ----------
         reason : StopReason
             Why the job should stop.
         """
-        if self._stop_reason is not StopReason.CANCEL:
+        if self._stop_reason is None or reason is StopReason.CANCEL:
             self._stop_reason = reason
 
     def report_progress(self, progress: JobProgress) -> None:

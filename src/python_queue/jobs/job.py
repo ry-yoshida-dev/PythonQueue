@@ -45,7 +45,11 @@ class Job:
     result : str | None, optional
         Output of the task as JSON text; set only once the job succeeded.
     failure : JobFailure | None, optional
-        Error of the last failed run; kept while the job waits for a retry.
+        Error of the last run that raised; kept while the job waits again.
+    is_cancel_requested : bool, optional
+        Whether the job was cancelled while running; its state changes only once its task returns.
+    orphan_count : int, optional
+        Runs left behind by a process or queue that ended first.
     """
 
     job_id: JobId
@@ -64,3 +68,5 @@ class Job:
     progress: JobProgress = field(default_factory=JobProgress)
     result: str | None = None
     failure: JobFailure | None = None
+    is_cancel_requested: bool = False
+    orphan_count: int = 0

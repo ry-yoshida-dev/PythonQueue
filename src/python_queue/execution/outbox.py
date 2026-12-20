@@ -1,7 +1,7 @@
 import logging
 from collections import deque
 from collections.abc import Callable
-from threading import Lock, RLock
+from threading import Lock, RLock, current_thread, main_thread
 
 from ..dispatch import Dispatcher
 
@@ -14,7 +14,7 @@ class Outbox:
 
     Deliveries are put in order while the queue holds its lock and handed to their dispatchers by ``flush`` once it is
     released, so listeners may call the queue. One thread flushes at a time; a thread that finds another flushing
-    leaves its deliveries to it. A listener that raises is logged and does not stop the others.
+    leaves its deliveries to it. A listener that raises is logged and does not stop the others, nor the thread.
     """
 
     def __init__(self) -> None:
@@ -61,5 +61,8 @@ class Outbox:
     def _dispatch(delivery: Callable[[], None], dispatcher: Dispatcher) -> None:
         try:
             dispatcher.dispatch(delivery)
-        except Exception:
+        except BaseException as error:
+            # Ctrl+C during a listener belongs to the main thread; anything else, even SystemExit, to the listener.
+            if isinstance(error, KeyboardInterrupt) and current_thread() is main_thread():
+                raise
             LOGGER.exception("A listener of the job queue failed.")

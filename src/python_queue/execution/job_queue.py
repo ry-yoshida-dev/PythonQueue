@@ -5,14 +5,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from queue import SimpleQueue
-from threading import Condition, Thread, current_thread
+from threading import TIMEOUT_MAX, Thread, current_thread
 from types import MappingProxyType, TracebackType
 from typing import ClassVar, Self
 
 from ..dispatch import Dispatcher, InlineDispatcher
 from ..events import JobEvent, JobEventKind, Subscription
-from ..exceptions import InvalidPayloadError, JobNotFoundError, JobStateError, QueueStoppedError, UnknownTaskError
+from ..exceptions import InvalidPayloadError, JobStateError, QueueStoppedError, UnknownTaskError
 from ..jobs import (
     MAX_DELAY_SECONDS,
     MAX_PRIORITY,
@@ -27,20 +26,18 @@ from ..jobs import (
 )
 from ..storage import JobStore
 from ..tasks import Task, TaskBinding
-from .capacity_plan import CapacityPlan
+from .job_board import JobBoard
 from .job_handle import JobHandle
 from .lifecycle import QueueLifecycle
 from .orphan_policy import OrphanPolicy
-from .outbox import Outbox
 from .resource_pool import ResourcePool
 from .result_promise import ResultPromise
 from .running_job import RunningJob
-from .settler import Settler
+from .scheduler import Scheduler
 from .stop_reason import StopReason
+from .worker_pool import WorkerPool
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
-
-type _Listener = Callable[[JobEvent], None]
 
 
 class JobQueue:
@@ -50,11 +47,13 @@ class JobQueue:
     Scheduling: a queued job starts when a worker is idle, the job is available (its delay or retry wait has passed)
     and the resources its task needs are free. Among startable jobs the highest priority wins, then the oldest. A job
     that cannot start may interrupt preemptible running jobs of lower priority when that frees what it needs; they are
-    queued again at their place and resume from their last stored payload. What they free is kept for that job.
+    queued again at their place and resume from their last stored payload. Resources a waiting job needs are kept for
+    it as they become free, so jobs after it cannot overtake it by taking them, even if units stay unused meanwhile.
 
     Stops are cooperative: cancelling or interrupting a running job asks its task to return at its next check of
     ``JobContext.is_stop_requested``. A task that never sees the request finishes normally. A task that sees it may
-    return, or raise, to stop. A cancelled job is never retried, whether or not its task saw the request.
+    return, or raise, to stop. A cancelled job is never retried, whether or not its task saw the request, not even by
+    a later queue. A run over the time limit of its task is stopped the same way and counts as failed.
 
     A store belongs to one queue at a time: ``start`` treats every job the store shows as running as left behind, so
     two queues sharing a store would run each other's jobs twice.
@@ -65,9 +64,6 @@ class JobQueue:
     """
 
     DEFAULT_STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
-    STORE_ERROR_RETRY_SECONDS: ClassVar[float] = 1.0
-    STORE_ATTEMPTS: ClassVar[int] = 5
-    MAX_WAIT_SECONDS: ClassVar[float] = 3600.0
 
     def __init__(
         self,
@@ -77,7 +73,9 @@ class JobQueue:
         resources: Mapping[str, int] = MappingProxyType({}),
         dispatcher: Dispatcher | None = None,
         orphan_policy: OrphanPolicy = OrphanPolicy.REQUEUE,
+        max_orphan_requeues: int = 5,
         progress_save_interval_seconds: float = 1.0,
+        retention_seconds: float | None = None,
         thread_name: str = "job-queue",
     ) -> None:
         """
@@ -92,50 +90,41 @@ class JobQueue:
         resources : Mapping[str, int], optional
             Units of each named resource tasks may hold, e.g. ``{"database": 4}``; none by default.
         dispatcher : Dispatcher | None, optional
-            Where listeners run unless they name their own; on the thread causing the event when ``None``.
+            Where listeners run unless they name their own; an ``InlineDispatcher`` when ``None``.
         orphan_policy : OrphanPolicy, optional
             What ``start`` does with jobs the store shows as running.
+        max_orphan_requeues : int, optional
+            Times one job may be queued again by ``OrphanPolicy.REQUEUE``; after that it fails, so that a job that
+            kills its process does not do so forever.
         progress_save_interval_seconds : float, optional
             Shortest time between two stores of the progress of one running job; every report is still published.
+        retention_seconds : float | None, optional
+            How long finished jobs are kept before they are deleted; until ``purge`` when ``None``.
         thread_name : str, optional
             Prefix of the names of the threads, for logs and debuggers.
 
         Raises
         ------
         ValueError
-            If ``worker_count`` is below 1, a resource capacity below 1, or the save interval negative.
+            If ``worker_count`` or a resource capacity is below 1, ``max_orphan_requeues`` or the save interval is
+            negative, or ``retention_seconds`` is negative or exceeds ten years.
         """
         if worker_count < 1:
             raise ValueError(f"worker_count must be at least 1, got {worker_count}.")
-        if progress_save_interval_seconds < 0:
+        if max_orphan_requeues < 0:
+            raise ValueError(f"max_orphan_requeues must not be negative, got {max_orphan_requeues}.")
+        if not progress_save_interval_seconds >= 0:
             raise ValueError(
                 f"progress_save_interval_seconds must not be negative, got {progress_save_interval_seconds}."
             )
-        self._store: JobStore = store
-        self._worker_count: int = worker_count
-        self._resources: ResourcePool = ResourcePool(resources)
+        if retention_seconds is not None and not 0 <= retention_seconds <= MAX_DELAY_SECONDS:
+            raise ValueError(f"retention_seconds must lie in [0, {MAX_DELAY_SECONDS}], got {retention_seconds}.")
         self._dispatcher: Dispatcher = dispatcher or InlineDispatcher()
         self._orphan_policy: OrphanPolicy = orphan_policy
-        self._progress_save_interval_seconds: float = progress_save_interval_seconds
-        self._condition: Condition = Condition()
-        self._lifecycle: QueueLifecycle = QueueLifecycle.CREATED
-        self._is_schedule_requested: bool = False
-        self._bindings: dict[str, TaskBinding] = {}
-        self._submission_bindings: dict[JobId, TaskBinding] = {}
-        self._settlers: dict[JobId, Settler] = {}
-        self._running: dict[JobId, RunningJob] = {}
-        self._idle_worker_count: int = worker_count
-        self._listeners: dict[int, tuple[_Listener, Dispatcher]] = {}
-        self._last_listener_key: int = 0
-        self._outbox: Outbox = Outbox()
-        self._work: SimpleQueue[RunningJob | None] = SimpleQueue()
-        self._scheduler_thread: Thread = Thread(
-            target=self._run_scheduler, name=f"{thread_name}-scheduler", daemon=True
-        )
-        self._worker_threads: tuple[Thread, ...] = tuple(
-            Thread(target=self._run_worker, name=f"{thread_name}-worker-{number}", daemon=True)
-            for number in range(1, worker_count + 1)
-        )
+        self._max_orphan_requeues: int = max_orphan_requeues
+        self._board: JobBoard = JobBoard(store, ResourcePool(resources), worker_count, progress_save_interval_seconds)
+        self._workers: WorkerPool = WorkerPool(self._board, worker_count, thread_name)
+        self._scheduler: Scheduler = Scheduler(self._board, self._workers, retention_seconds, thread_name)
 
     @property
     def lifecycle(self) -> QueueLifecycle:
@@ -147,7 +136,7 @@ class JobQueue:
         QueueLifecycle
             Current phase.
         """
-        return self._lifecycle
+        return self._board.lifecycle
 
     @property
     def task_names(self) -> frozenset[str]:
@@ -159,8 +148,8 @@ class JobQueue:
         frozenset[str]
             Task names.
         """
-        with self._condition:
-            return frozenset(self._bindings)
+        with self._board.condition:
+            return frozenset(self._board.bindings)
 
     @property
     def resource_capacities(self) -> Mapping[str, int]:
@@ -172,7 +161,7 @@ class JobQueue:
         Mapping[str, int]
             Capacity by resource name.
         """
-        return self._resources.capacities
+        return self._board.resources.capacities
 
     def register[PayloadT, ResultT, PartialT](self, task: Task[PayloadT, ResultT, PartialT]) -> None:
         """
@@ -191,13 +180,13 @@ class JobQueue:
             If the queue is stopping or stopped.
         """
         binding: TaskBinding = TaskBinding.of(task)
-        with self._condition:
-            self._require_accepting()
-            if binding.name in self._bindings:
+        with self._board.condition:
+            self._board.require_accepting()
+            if binding.name in self._board.bindings:
                 raise ValueError(f"A task named {binding.name!r} is registered.")
-            self._resources.validate(binding.resources)
-            self._bindings[binding.name] = binding
-            self._request_schedule()
+            self._board.resources.validate(binding.resources)
+            self._board.bindings[binding.name] = binding
+            self._board.request_schedule()
 
     def start(self) -> None:
         """
@@ -210,18 +199,17 @@ class JobQueue:
         RuntimeError
             If the queue already runs.
         """
-        with self._condition:
-            if self._lifecycle is not QueueLifecycle.CREATED:
-                if not self._lifecycle.is_accepting:
-                    raise QueueStoppedError("A stopped queue cannot start again.")
+        with self._board.condition:
+            if not self._board.lifecycle.is_accepting:
+                raise QueueStoppedError("A stopped queue cannot start again.")
+            if self._board.lifecycle is QueueLifecycle.RUNNING:
                 raise RuntimeError("The queue already runs.")
             self._recover_orphans()
-            self._lifecycle = QueueLifecycle.RUNNING
-            self._scheduler_thread.start()
-            for thread in self._worker_threads:
-                thread.start()
-            self._request_schedule()
-        self._outbox.flush()
+            self._board.lifecycle = QueueLifecycle.RUNNING
+            self._scheduler.thread.start()
+            self._workers.start()
+            self._board.request_schedule()
+        self._board.outbox.flush()
 
     def stop(
         self, timeout_seconds: float = DEFAULT_STOP_TIMEOUT_SECONDS, *, is_cancelling_running: bool = False
@@ -244,33 +232,69 @@ class JobQueue:
         -------
         bool
             Whether every thread ended in time.
+
+        Raises
+        ------
+        ValueError
+            If ``timeout_seconds`` is negative.
         """
-        with self._condition:
-            if self._lifecycle is QueueLifecycle.CREATED:
-                self._lifecycle = QueueLifecycle.STOPPED
-                self._abandon_waiters()
+        self._require_timeout(timeout_seconds)
+        with self._board.condition:
+            if self._board.lifecycle is QueueLifecycle.CREATED:
+                self._end()
                 return True
-            if self._lifecycle is QueueLifecycle.RUNNING:
-                self._lifecycle = QueueLifecycle.STOPPING
-                reason: StopReason = StopReason.CANCEL if is_cancelling_running else StopReason.INTERRUPT
-                for running in self._running.values():
-                    running.request_stop(reason)
-                for _ in self._worker_threads:
-                    self._work.put(None)
-                self._condition.notify_all()
+            if self._board.lifecycle is QueueLifecycle.RUNNING:
+                self._board.lifecycle = QueueLifecycle.STOPPING
+                for running in self._board.running.values():
+                    self._request_end(running, is_cancelling_running)
+                self._workers.request_end()
+                self._board.condition.notify_all()
         deadline: float = time.monotonic() + timeout_seconds
-        threads: tuple[Thread, ...] = (self._scheduler_thread, *self._worker_threads)
+        threads: tuple[Thread, ...] = (self._scheduler.thread, *self._workers.threads)
         for thread in threads:
             if thread.is_alive() and thread is not current_thread():
-                thread.join(max(deadline - time.monotonic(), 0.0))
+                thread.join(min(max(deadline - time.monotonic(), 0.0), TIMEOUT_MAX))
         is_ended: bool = not any(thread.is_alive() for thread in threads)
-        with self._condition:
-            self._lifecycle = QueueLifecycle.STOPPED
+        with self._board.condition:
             # Jobs still running may no longer write to the store, which another queue may use by now.
-            self._running.clear()
-            self._abandon_waiters()
-        self._outbox.flush()
+            self._board.running.clear()
+            self._end()
+        self._board.outbox.flush()
         return is_ended
+
+    def wait_until_idle(self, timeout_seconds: float | None = None) -> bool:
+        """
+        Wait until every job of the registered tasks finished, e.g. to let the work end before ``stop``.
+
+        Delayed jobs and retries count as unfinished. Do not call it from a task or a listener, whose own job or
+        thread it may wait for.
+
+        Parameters
+        ----------
+        timeout_seconds : float | None, optional
+            Longest wait; no limit when ``None``.
+
+        Returns
+        -------
+        bool
+            Whether the queue became idle in time.
+
+        Raises
+        ------
+        ValueError
+            If ``timeout_seconds`` is negative.
+        QueueStoppedError
+            If the queue is stopping or stopped, or stops during the wait.
+        """
+        if timeout_seconds is not None:
+            self._require_timeout(timeout_seconds)
+            timeout_seconds = min(timeout_seconds, TIMEOUT_MAX)
+        with self._board.condition:
+            is_settled: bool = self._board.condition.wait_for(
+                lambda: not self._board.lifecycle.is_accepting or self._board.is_idle, timeout_seconds
+            )
+            self._board.require_accepting()
+            return is_settled
 
     def __enter__(self) -> Self:
         self.start()
@@ -337,15 +361,15 @@ class JobQueue:
             else TaskBinding.of(task, partial_listener, partial_dispatcher or self._dispatcher)
         )
         promise: ResultPromise[ResultT] = ResultPromise(task.result_serializer)
-        with self._condition:
-            registered: TaskBinding | None = self._bindings.get(task.name)
+        with self._board.condition:
+            registered: TaskBinding | None = self._board.bindings.get(task.name)
             if registered is None or registered.task_identity != id(task):
                 raise UnknownTaskError(task.name)
             job: Job = self._insert(task.name, payload_text, priority, label, is_preemptible, delay_seconds)
-            self._settlers[job.job_id] = promise
+            self._board.settlers[job.job_id] = promise
             if binding is not None:
-                self._submission_bindings[job.job_id] = replace(registered, run=binding.run)
-        self._outbox.flush()
+                self._board.submission_bindings[job.job_id] = replace(registered, run=binding.run)
+        self._board.outbox.flush()
         return JobHandle(job.job_id, promise.future, self)
 
     def submit_encoded(
@@ -392,17 +416,17 @@ class JobQueue:
         QueueStoppedError
             If the queue is stopping or stopped.
         """
-        with self._condition:
-            binding: TaskBinding | None = self._bindings.get(task_name)
+        with self._board.condition:
+            binding: TaskBinding | None = self._board.bindings.get(task_name)
         if binding is None:
             raise UnknownTaskError(task_name)
         try:
             binding.validate_payload(payload)
         except ValueError as error:
             raise InvalidPayloadError(task_name, str(error)) from error
-        with self._condition:
+        with self._board.condition:
             job: Job = self._insert(task_name, payload, priority, label, is_preemptible, delay_seconds)
-        self._outbox.flush()
+        self._board.outbox.flush()
         return job
 
     def get(self, job_id: JobId) -> Job:
@@ -424,8 +448,8 @@ class JobQueue:
         JobNotFoundError
             If no job has the identifier.
         """
-        with self._condition:
-            return self._current(job_id)
+        with self._board.condition:
+            return self._board.current(job_id)
 
     def list_jobs(self, query: JobQuery | None = None) -> list[Job]:
         """
@@ -441,9 +465,9 @@ class JobQueue:
         list[Job]
             Matching jobs.
         """
-        with self._condition:
-            jobs: list[Job] = self._store.list_jobs(query or JobQuery())
-            return [self._running[job.job_id].job if job.job_id in self._running else job for job in jobs]
+        with self._board.condition:
+            jobs: list[Job] = self._board.store.list_jobs(query or JobQuery())
+            return [self._board.running[job.job_id].job if job.job_id in self._board.running else job for job in jobs]
 
     def cancel(self, job_id: JobId) -> Job:
         """
@@ -457,23 +481,69 @@ class JobQueue:
         Returns
         -------
         Job
-            Snapshot after the request; a running job shows its cancellation only when it returns.
+            Snapshot after the request; a running job shows ``is_cancel_requested`` until it returns.
 
         Raises
         ------
         JobNotFoundError
             If no job has the identifier.
         """
-        with self._condition:
-            running: RunningJob | None = self._running.get(job_id)
+        with self._board.condition:
+            running: RunningJob | None = self._board.running.get(job_id)
             if running is not None:
-                running.request_stop(StopReason.CANCEL)
-                return running.job
-            job: Job = self._current(job_id)
-            if job.state is JobState.QUEUED:
-                job = replace(job, state=JobState.CANCELLED, finished_at=self._now())
-                self._finish(job)
-        self._outbox.flush()
+                self._board.request_cancel(running)
+                job: Job = running.job
+            else:
+                job = self._board.current(job_id)
+                if job.state is JobState.QUEUED:
+                    job = replace(job, state=JobState.CANCELLED, finished_at=datetime.now(UTC))
+                    self._board.finish(job)
+        self._board.outbox.flush()
+        return job
+
+    def retry(self, job_id: JobId) -> Job:
+        """
+        Queue a failed or cancelled job again, from its last stored payload and with every attempt of its task.
+
+        Handles from before stay settled; follow the job by its identifier.
+
+        Parameters
+        ----------
+        job_id : JobId
+            Identifier of the job.
+
+        Returns
+        -------
+        Job
+            Queued job.
+
+        Raises
+        ------
+        JobNotFoundError
+            If no job has the identifier.
+        JobStateError
+            If the job has neither failed nor been cancelled.
+        QueueStoppedError
+            If the queue is stopping or stopped.
+        """
+        with self._board.condition:
+            self._board.require_accepting()
+            job: Job = self._board.current(job_id)
+            if job.state not in (JobState.FAILED, JobState.CANCELLED):
+                raise JobStateError(job, "retry")
+            self._board.requeue(
+                replace(
+                    job,
+                    available_at=datetime.now(UTC),
+                    finished_at=None,
+                    failure_count=0,
+                    orphan_count=0,
+                    is_cancel_requested=False,
+                    progress=JobProgress(),
+                )
+            )
+            job = self._board.current(job_id)
+        self._board.outbox.flush()
         return job
 
     def set_priority(self, job_id: JobId, priority: int) -> Job:
@@ -502,18 +572,18 @@ class JobQueue:
             If ``priority`` is out of range.
         """
         self._require_priority(priority)
-        with self._condition:
-            job: Job = self._current(job_id)
+        with self._board.condition:
+            job: Job = self._board.current(job_id)
             if job.state.is_finished:
                 raise JobStateError(job, "change the priority of")
             job = replace(job, priority=priority)
-            self._store.update(job)
-            running: RunningJob | None = self._running.get(job_id)
+            self._board.store.update(job)
+            running: RunningJob | None = self._board.running.get(job_id)
             if running is not None:
                 running.job = job
-            self._publish(JobEventKind.UPDATED, job)
-            self._request_schedule()
-        self._outbox.flush()
+            self._board.publish(JobEventKind.UPDATED, job)
+            self._board.request_schedule()
+        self._board.outbox.flush()
         return job
 
     def read_result[PayloadT, ResultT, PartialT](
@@ -543,8 +613,8 @@ class JobQueue:
         JobStateError
             If the job has not succeeded.
         """
-        with self._condition:
-            job: Job = self._current(job_id)
+        with self._board.condition:
+            job: Job = self._board.current(job_id)
         if job.task_name != task.name:
             raise UnknownTaskError(task.name)
         if job.state is not JobState.SUCCEEDED or job.result is None:
@@ -572,15 +642,10 @@ class JobQueue:
         """
         if finished_before.tzinfo is None:
             raise ValueError("finished_before must be timezone-aware.")
-        with self._condition:
-            jobs: list[Job] = self._store.list_jobs(
-                JobQuery(states=JobState.finished_states(), finished_before=finished_before)
-            )
-            self._store.delete([job.job_id for job in jobs])
-            for job in jobs:
-                self._publish(JobEventKind.DELETED, job)
-        self._outbox.flush()
-        return len(jobs)
+        with self._board.condition:
+            count: int = self._board.purge(finished_before)
+        self._board.outbox.flush()
+        return count
 
     def subscribe(self, listener: Callable[[JobEvent], None], dispatcher: Dispatcher | None = None) -> Subscription:
         """
@@ -598,37 +663,23 @@ class JobQueue:
         Subscription
             Registration to close when the events are no longer needed.
         """
-        with self._condition:
-            self._last_listener_key += 1
-            key: int = self._last_listener_key
-            self._listeners[key] = (listener, dispatcher or self._dispatcher)
+        with self._board.condition:
+            key: int = self._board.subscribe(listener, dispatcher or self._dispatcher)
         return Subscription(partial(self._unsubscribe, key))
 
     def _unsubscribe(self, key: int) -> None:
-        with self._condition:
-            _ = self._listeners.pop(key, None)
+        with self._board.condition:
+            self._board.unsubscribe(key)
 
     @staticmethod
-    def _now() -> datetime:
-        return datetime.now(UTC)
-
-    def _require_accepting(self) -> None:
-        if not self._lifecycle.is_accepting:
-            raise QueueStoppedError("The queue is stopping or stopped.")
+    def _require_timeout(timeout_seconds: float) -> None:
+        if not timeout_seconds >= 0:
+            raise ValueError(f"timeout_seconds must not be negative, got {timeout_seconds}.")
 
     @staticmethod
     def _require_priority(priority: int) -> None:
         if not MIN_PRIORITY <= priority <= MAX_PRIORITY:
             raise ValueError(f"priority must lie in [{MIN_PRIORITY}, {MAX_PRIORITY}], got {priority}.")
-
-    def _current(self, job_id: JobId) -> Job:
-        running: RunningJob | None = self._running.get(job_id)
-        if running is not None:
-            return running.job
-        job: Job | None = self._store.get(job_id)
-        if job is None:
-            raise JobNotFoundError(job_id)
-        return job
 
     def _insert(
         self, task_name: str, payload: str, priority: int, label: str, is_preemptible: bool, delay_seconds: float
@@ -636,9 +687,9 @@ class JobQueue:
         if not 0 <= delay_seconds <= MAX_DELAY_SECONDS:
             raise ValueError(f"delay_seconds must lie in [0, {MAX_DELAY_SECONDS}], got {delay_seconds}.")
         self._require_priority(priority)
-        self._require_accepting()
-        now: datetime = self._now()
-        job: Job = self._store.insert(
+        self._board.require_accepting()
+        now: datetime = datetime.now(UTC)
+        job: Job = self._board.store.insert(
             JobDraft(
                 job_id=JobId(uuid.uuid4().hex),
                 task_name=task_name,
@@ -650,228 +701,37 @@ class JobQueue:
                 available_at=now + timedelta(seconds=delay_seconds),
             )
         )
-        self._publish(JobEventKind.SUBMITTED, job)
-        self._request_schedule()
+        self._board.publish(JobEventKind.SUBMITTED, job)
+        self._board.request_schedule()
         return job
 
-    def _publish(self, kind: JobEventKind, job: Job) -> None:
-        event: JobEvent = JobEvent(kind=kind, job=job)
-        for listener, dispatcher in self._listeners.values():
-            self._outbox.put(partial(listener, event), dispatcher)
+    def _request_end(self, running: RunningJob, is_cancelling: bool) -> None:
+        if not is_cancelling:
+            running.request_stop(StopReason.INTERRUPT)
+            return
+        try:
+            self._board.request_cancel(running)
+        except Exception:
+            # The task is asked to stop all the same, and the queue must go on stopping.
+            LOGGER.exception("Storing the cancellation of job %s failed.", running.job_id)
 
-    def _request_schedule(self) -> None:
-        self._is_schedule_requested = True
-        self._condition.notify_all()
-
-    def _abandon_waiters(self) -> None:
-        for settler in self._settlers.values():
-            settler.abandon()
-        self._settlers.clear()
-        self._submission_bindings.clear()
+    def _end(self) -> None:
+        self._board.lifecycle = QueueLifecycle.STOPPED
+        self._board.abandon_waiters()
+        self._board.condition.notify_all()
 
     def _recover_orphans(self) -> None:
-        now: datetime = self._now()
-        for job in self._store.list_jobs(JobQuery(states=frozenset({JobState.RUNNING}))):
-            match self._orphan_policy:
-                case OrphanPolicy.REQUEUE:
-                    self._requeue(replace(job, state=JobState.QUEUED, started_at=None))
-                case OrphanPolicy.FAIL:
-                    failure: JobFailure = JobFailure(
-                        error_type="OrphanedJob",
-                        message="The process running the job ended before the job finished.",
-                        traceback="",
-                    )
-                    self._finish(replace(job, state=JobState.FAILED, finished_at=now, failure=failure))
-
-    def _run_scheduler(self) -> None:
-        timeout_seconds: float | None = None
-        while True:
-            with self._condition:
-                while not self._is_schedule_requested and self._lifecycle is QueueLifecycle.RUNNING:
-                    if not self._condition.wait(timeout_seconds):
-                        break
-                if self._lifecycle is not QueueLifecycle.RUNNING:
-                    return
-                self._is_schedule_requested = False
-                try:
-                    wait_seconds: float | None = self._start_ready_jobs()
-                    timeout_seconds = None if wait_seconds is None else min(wait_seconds, self.MAX_WAIT_SECONDS)
-                except Exception:
-                    LOGGER.exception(
-                        "Scheduling jobs failed; trying again in %s seconds.", self.STORE_ERROR_RETRY_SECONDS
-                    )
-                    timeout_seconds = self.STORE_ERROR_RETRY_SECONDS
-            self._outbox.flush()
-
-    def _start_ready_jobs(self) -> float | None:
-        now: datetime = self._now()
-        plan: CapacityPlan = CapacityPlan(self._resources, self._idle_worker_count, self._running.values())
-        task_names: set[str] = set(self._bindings)
-        while task_names and not plan.is_exhausted:
-            job: Job | None = self._store.find_next(task_names, now)
-            if job is None:
-                break
-            required: Mapping[str, int] = self._bindings[job.task_name].resources
-            if plan.is_startable(required):
-                self._start(job, now)
-                plan.record_start(required)
+        now: datetime = datetime.now(UTC)
+        for orphan in self._board.store.list_jobs(JobQuery(states=frozenset({JobState.RUNNING}))):
+            job: Job = replace(orphan, orphan_count=orphan.orphan_count + 1)
+            if job.is_cancel_requested:
+                self._board.finish(replace(job, state=JobState.CANCELLED, finished_at=now))
+            elif self._orphan_policy is OrphanPolicy.REQUEUE and job.orphan_count <= self._max_orphan_requeues:
+                self._board.requeue(job)
             else:
-                # Later jobs of the task need the same resources, so they cannot start before this one either.
-                task_names.remove(job.task_name)
-                plan.reserve(job.priority, required)
-        next_available_at: datetime | None = self._store.next_available_at(list(self._bindings), now)
-        return None if next_available_at is None else max((next_available_at - now).total_seconds(), 0.0)
-
-    def _start(self, job: Job, now: datetime) -> None:
-        binding: TaskBinding = self._submission_bindings.get(job.job_id) or self._bindings[job.task_name]
-        started: Job = replace(job, state=JobState.RUNNING, started_at=now)
-        self._store.update(started)
-        running: RunningJob = RunningJob(
-            started, binding, self._on_progress, self._on_payload_replaced, self._on_delivery
-        )
-        running.last_saved_at = time.monotonic()
-        self._resources.acquire(binding.resources)
-        self._idle_worker_count -= 1
-        self._running[job.job_id] = running
-        self._publish(JobEventKind.STARTED, started)
-        self._work.put(running)
-
-    def _run_worker(self) -> None:
-        while (running := self._work.get()) is not None:
-            self._execute(running)
-
-    def _execute(self, running: RunningJob) -> None:
-        try:
-            result: str = running.binding.run(running.job.payload, running)
-        except BaseException as error:
-            # Even SystemExit ends only the job: a worker that died would never take another one.
-            if running.observed_stop_reason is None:
-                LOGGER.exception("Job %s of the task %r failed.", running.job_id, running.binding.name)
-            self._conclude(running, partial(self._end_with_error, running, error))
-        else:
-            self._conclude(running, partial(self._end_with_result, running, result))
-        self._outbox.flush()
-
-    def _conclude(self, running: RunningJob, end: Callable[[], None]) -> None:
-        for remaining_attempts in reversed(range(self.STORE_ATTEMPTS)):
-            with self._condition:
-                # Once stopped, the caller may have closed the store; the job stays running there, as an orphan.
-                if self._lifecycle is QueueLifecycle.STOPPED:
-                    self._release(running)
-                    return
-                try:
-                    end()
-                except Exception as error:
-                    LOGGER.exception(
-                        "Storing the end of job %s failed; %s attempts remain.", running.job_id, remaining_attempts
-                    )
-                    if remaining_attempts == 0:
-                        self._release(running)
-                        self._give_up(running.job_id, error)
-                        return
-                else:
-                    self._release(running)
-                    return
-            time.sleep(self.STORE_ERROR_RETRY_SECONDS)
-
-    def _give_up(self, job_id: JobId, error: Exception) -> None:
-        settler: Settler | None = self._settlers.pop(job_id, None)
-        if settler is not None:
-            settler.fail(error)
-        _ = self._submission_bindings.pop(job_id, None)
-        self._request_schedule()
-
-    def _release(self, running: RunningJob) -> None:
-        _ = self._running.pop(running.job_id, None)
-        self._resources.release(running.binding.resources)
-        self._idle_worker_count += 1
-
-    def _end_with_result(self, running: RunningJob, result: str) -> None:
-        job: Job = running.job
-        match running.observed_stop_reason:
-            case None:
-                self._finish(
-                    replace(job, state=JobState.SUCCEEDED, finished_at=self._now(), result=result, failure=None)
+                failure: JobFailure = JobFailure(
+                    error_type="OrphanedJob",
+                    message="The process running the job ended before the job finished.",
+                    traceback="",
                 )
-            case StopReason.CANCEL:
-                self._finish(replace(job, state=JobState.CANCELLED, finished_at=self._now()))
-            case StopReason.INTERRUPT:
-                self._requeue(replace(job, state=JobState.QUEUED, started_at=None))
-
-    def _end_with_error(self, running: RunningJob, error: BaseException) -> None:
-        job: Job = running.job
-        now: datetime = self._now()
-        failure: JobFailure = JobFailure.from_exception(error)
-        match running.observed_stop_reason:
-            case StopReason.CANCEL:
-                self._finish(replace(job, state=JobState.CANCELLED, finished_at=now, failure=failure))
-                return
-            case StopReason.INTERRUPT:
-                self._requeue(replace(job, state=JobState.QUEUED, started_at=None))
-                return
-            case None:
-                pass
-        failure_count: int = job.failure_count + 1
-        if running.binding.retry_policy.is_retrying(error, failure_count):
-            if running.stop_reason is StopReason.CANCEL:
-                self._finish(
-                    replace(
-                        job, state=JobState.CANCELLED, finished_at=now, failure_count=failure_count, failure=failure
-                    )
-                )
-                return
-            delay: timedelta = timedelta(seconds=running.binding.retry_policy.delay_seconds(failure_count))
-            self._requeue(
-                replace(
-                    job,
-                    state=JobState.QUEUED,
-                    started_at=None,
-                    available_at=now + delay,
-                    failure_count=failure_count,
-                    failure=failure,
-                )
-            )
-        else:
-            self._finish(
-                replace(job, state=JobState.FAILED, finished_at=now, failure_count=failure_count, failure=failure)
-            )
-
-    def _finish(self, job: Job) -> None:
-        self._store.update(job)
-        self._publish(JobEventKind.FINISHED, job)
-        settler: Settler | None = self._settlers.pop(job.job_id, None)
-        if settler is not None:
-            settler.settle(job)
-        _ = self._submission_bindings.pop(job.job_id, None)
-        self._request_schedule()
-
-    def _requeue(self, job: Job) -> None:
-        self._store.update(job)
-        self._publish(JobEventKind.REQUEUED, job)
-        self._request_schedule()
-
-    def _on_progress(self, running: RunningJob, progress: JobProgress) -> None:
-        with self._condition:
-            if self._running.get(running.job_id) is not running:
-                return
-            job: Job = replace(running.job, progress=progress)
-            now: float = time.monotonic()
-            if now - running.last_saved_at >= self._progress_save_interval_seconds:
-                self._store.update(job)
-                running.last_saved_at = now
-            running.job = job
-            self._publish(JobEventKind.PROGRESSED, running.job)
-        self._outbox.flush()
-
-    def _on_payload_replaced(self, running: RunningJob, payload: str) -> None:
-        with self._condition:
-            if self._running.get(running.job_id) is not running:
-                return
-            job: Job = replace(running.job, payload=payload)
-            self._store.update(job)
-            running.job = job
-            running.last_saved_at = time.monotonic()
-
-    def _on_delivery(self, delivery: Callable[[], None], dispatcher: Dispatcher) -> None:
-        self._outbox.put(delivery, dispatcher)
-        self._outbox.flush()
+                self._board.finish(replace(job, state=JobState.FAILED, finished_at=now, failure=failure))

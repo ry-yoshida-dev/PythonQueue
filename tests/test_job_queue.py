@@ -8,6 +8,7 @@ from python_queue import (
     InvalidPayloadError,
     Job,
     JobCancelledError,
+    JobContext,
     JobEvent,
     JobEventKind,
     JobFailedError,
@@ -22,9 +23,10 @@ from python_queue import (
     RetryPolicy,
     UnknownTaskError,
 )
+from python_queue.execution.scheduler import Scheduler
 from python_queue.jobs import JobDraft, JobId
 
-from .support import FlakyTask, StepTask, wait_until
+from .support import CallTask, FlakyTask, StepTask, wait_until
 
 
 def test_a_job_runs_and_returns_its_result(store: JobStore) -> None:
@@ -375,3 +377,114 @@ def test_stop_is_safe_to_repeat_before_and_after_start() -> None:
     started: JobQueue = JobQueue(MemoryJobStore())
     started.start()
     assert started.stop() and started.stop()
+
+
+def test_small_jobs_do_not_overtake_one_that_waits_for_several_units(store: JobStore) -> None:
+    releases: list[threading.Event] = [threading.Event() for _ in range(4)]
+    started: list[str] = []
+
+    def wait(payload: int, context: JobContext[int, None]) -> int:
+        _ = releases[payload].wait(5)
+        return payload
+
+    small: CallTask = CallTask("small", wait, resources={"device": 1})
+    large: StepTask = StepTask("large", resources={"device": 2})
+    free: StepTask = StepTask("free")
+    with JobQueue(store, worker_count=4, resources={"device": 2}) as queue:
+        queue.register(small)
+        queue.register(large)
+        queue.register(free)
+        _ = queue.subscribe(
+            lambda event: started.append(event.job.task_name) if event.kind is JobEventKind.STARTED else None
+        )
+        smalls: list[JobHandle[int]] = [queue.submit(small, payload) for payload in range(4)]
+        wait_until(lambda: len(started) == 2)
+        big: JobHandle[int] = queue.submit(large, 1, priority=10)
+        releases[0].set()
+        assert smalls[0].result(5) == 0
+        # The worker kept free by the waiting job still serves jobs that need no unit.
+        assert queue.submit(free, 1).result(5) == 1
+        for release in releases:
+            release.set()
+        assert big.result(5) == 1
+        assert queue.wait_until_idle(5)
+    assert started == ["small", "small", "free", "large", "small", "small"]
+
+
+def test_a_run_over_its_time_limit_fails_and_is_retried(store: JobStore) -> None:
+    attempts: list[int] = []
+
+    def run(payload: int, context: JobContext[int, None]) -> int:
+        attempts.append(context.attempt_number)
+        wait_until(lambda: context.is_stop_requested)
+        return payload
+
+    policy: RetryPolicy = RetryPolicy(max_attempts=2, initial_delay_seconds=0)
+    task: CallTask = CallTask("slow", run, retry_policy=policy, time_limit_seconds=0.02)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        with pytest.raises(JobFailedError, match="time limit"):
+            _ = queue.submit(task, 1).result(5)
+        with pytest.raises(ValueError, match="time limit"):
+            queue.register(CallTask("invalid", run, time_limit_seconds=0))
+    assert attempts == [1, 2]
+
+
+def test_failed_and_cancelled_jobs_can_be_retried(store: JobStore) -> None:
+    is_broken: threading.Event = threading.Event()
+    is_broken.set()
+
+    def run(payload: int, context: JobContext[int, None]) -> int:
+        if is_broken.is_set():
+            raise ConnectionError("down")
+        return payload
+
+    task: CallTask = CallTask("job", run)
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    cancelled: JobHandle[int] = queue.submit(task, 1)
+    with pytest.raises(JobStateError):
+        _ = queue.retry(cancelled.job_id)
+    _ = cancelled.cancel()
+    with queue:
+        failed: JobHandle[int] = queue.submit(task, 2)
+        with pytest.raises(JobFailedError):
+            _ = failed.result(5)
+        is_broken.clear()
+        for handle in (cancelled, failed):
+            job: Job = queue.retry(handle.job_id)
+            assert job.state is JobState.QUEUED and job.failure_count == 0 and job.finished_at is None
+        assert queue.wait_until_idle(5)
+        assert [queue.read_result(task, handle.job_id) for handle in (cancelled, failed)] == [1, 2]
+    with pytest.raises(QueueStoppedError):
+        _ = queue.retry(failed.job_id)
+
+
+def test_waiting_until_idle_covers_delayed_jobs_and_ends_with_the_queue(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    queue: JobQueue = JobQueue(store)
+    with queue:
+        queue.register(task)
+        assert queue.wait_until_idle(0)
+        _ = queue.submit(task, 1, delay_seconds=0.05)
+        assert not queue.wait_until_idle(0)
+        assert queue.wait_until_idle(5)
+        assert task.starts == [1]
+        _ = queue.submit(task, 1, delay_seconds=60)
+        stopper: threading.Timer = threading.Timer(0.02, queue.stop)
+        stopper.start()
+        with pytest.raises(QueueStoppedError):
+            _ = queue.wait_until_idle()
+        stopper.join()
+
+
+def test_finished_jobs_are_deleted_after_their_retention(store: JobStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Scheduler, "MIN_PURGE_INTERVAL_SECONDS", 0.01)
+    task: StepTask = StepTask()
+    with JobQueue(store, retention_seconds=0.02) as queue:
+        queue.register(task)
+        assert queue.submit(task, 1).result(5) == 1
+        waiting: JobHandle[int] = queue.submit(task, 1, delay_seconds=60)
+        wait_until(lambda: [job.job_id for job in queue.list_jobs()] == [waiting.job_id])
+    with pytest.raises(ValueError, match="retention_seconds"):
+        _ = JobQueue(store, retention_seconds=-1)

@@ -2,6 +2,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,8 @@ def test_update_moves_jobs_in_and_out_of_the_queue(store: JobStore) -> None:
         failure_count=1,
         progress=JobProgress(completed=2, total=3, message="m"),
         failure=JobFailure(error_type="E", message="boom", traceback="tb"),
+        is_cancel_requested=True,
+        orphan_count=2,
     )
     store.update(finished)
     assert store.get(JobId("1")) == finished
@@ -150,3 +153,45 @@ def test_sqlite_store_refuses_a_newer_layout(tmp_path: Path) -> None:
         _ = connection.execute(f"PRAGMA user_version = {SqliteJobStore.SCHEMA_VERSION + 1}")
     with pytest.raises(sqlite3.DatabaseError, match="newer"):
         _ = SqliteJobStore(path)
+
+
+def test_drafts_refuse_text_no_store_can_write() -> None:
+    with pytest.raises(ValueError):
+        _ = replace(draft("1"), label="\ud800")
+
+
+def test_sqlite_store_locks_its_file_until_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path: Path = tmp_path / "jobs.db"
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0.01))
+    with SqliteJobStore(path), pytest.raises(sqlite3.OperationalError, match="locked"):
+        _ = SqliteJobStore(path)
+    with SqliteJobStore(path) as store:
+        assert store.list_jobs(JobQuery()) == []
+
+
+def test_sqlite_store_upgrades_the_first_layout(tmp_path: Path) -> None:
+    path: Path = tmp_path / "jobs.db"
+    with SqliteJobStore(path) as store:
+        job: Job = store.insert(draft("1"))
+    with closing(sqlite3.connect(path)) as connection:
+        for column in ("is_cancel_requested", "orphan_count"):
+            _ = connection.execute(f"ALTER TABLE jobs DROP COLUMN {column}")
+        _ = connection.execute("PRAGMA user_version = 1")
+    for _ in range(2):
+        with SqliteJobStore(path) as upgraded:
+            assert upgraded.get(JobId("1")) == job
+
+
+def test_sqlite_store_deletes_all_jobs_or_none(tmp_path: Path) -> None:
+    path: Path = tmp_path / "jobs.db"
+    with SqliteJobStore(path) as store:
+        for job_id in ("1", "2"):
+            _ = store.insert(draft(job_id))
+    with closing(sqlite3.connect(path)) as connection:
+        _ = connection.execute(
+            "CREATE TRIGGER keep BEFORE DELETE ON jobs WHEN OLD.job_id = '2' BEGIN SELECT RAISE(ABORT, 'kept'); END"
+        )
+    with SqliteJobStore(path) as store:
+        with pytest.raises(sqlite3.IntegrityError, match="kept"):
+            store.delete([JobId("1"), JobId("2")])
+        assert len(store.list_jobs(JobQuery())) == 2

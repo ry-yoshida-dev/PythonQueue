@@ -47,19 +47,7 @@ class MemoryJobStore(JobStore):
         if draft.job_id in self._jobs:
             raise ValueError(f"A job with the identifier {draft.job_id!r} exists.")
         self._last_sequence += 1
-        job: Job = Job(
-            job_id=draft.job_id,
-            task_name=draft.task_name,
-            payload=draft.payload,
-            label=draft.label,
-            state=JobState.QUEUED,
-            priority=draft.priority,
-            is_preemptible=draft.is_preemptible,
-            sequence=self._last_sequence,
-            failure_count=0,
-            created_at=draft.created_at,
-            available_at=draft.available_at,
-        )
+        job: Job = draft.to_job(self._last_sequence)
         self._jobs[job.job_id] = job
         self._index(job)
         return job

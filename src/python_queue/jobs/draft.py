@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from datetime import datetime
 
+from .job import Job
 from .job_id import JobId
+from .state import JobState
 
 
 @dataclass(frozen=True)
@@ -31,7 +33,7 @@ class JobDraft:
     Raises
     ------
     ValueError
-        If a time is naive or ``task_name`` is empty.
+        If a time is naive, ``task_name`` is empty, or a text cannot be written as UTF-8.
     """
 
     job_id: JobId
@@ -44,8 +46,38 @@ class JobDraft:
     available_at: datetime
 
     def __post_init__(self) -> None:
-        """Validate the task name and the times."""
+        """Validate the texts and the times."""
         if not self.task_name:
             raise ValueError("task_name must not be empty.")
         if self.created_at.tzinfo is None or self.available_at.tzinfo is None:
             raise ValueError("created_at and available_at must be timezone-aware.")
+        for text in (self.task_name, self.payload, self.label):
+            _ = text.encode()
+
+    def to_job(self, sequence: int) -> Job:
+        """
+        Make the queued job a store keeps.
+
+        Parameters
+        ----------
+        sequence : int
+            Number the store gives the job.
+
+        Returns
+        -------
+        Job
+            Queued job.
+        """
+        return Job(
+            job_id=self.job_id,
+            task_name=self.task_name,
+            payload=self.payload,
+            label=self.label,
+            state=JobState.QUEUED,
+            priority=self.priority,
+            is_preemptible=self.is_preemptible,
+            sequence=sequence,
+            failure_count=0,
+            created_at=self.created_at,
+            available_at=self.available_at,
+        )

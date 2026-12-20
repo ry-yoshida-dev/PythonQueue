@@ -16,4 +16,5 @@ The job model shared by stores, the queue and clients: immutable snapshots of jo
 | [failure.py](failure.py) | `JobFailure`, the error that ended a run. |
 | [query.py](query.py) | `JobQuery`, which jobs to list. |
 | [limits.py](limits.py) | Largest priorities and delays every store can keep. |
+| [text.py](text.py) | `to_storable`, which escapes text stores cannot write. |
 | [order.py](order.py) | `JobOrder`, the order jobs are listed in. |

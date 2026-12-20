@@ -9,7 +9,10 @@ them, and publishes their changes. A `JobHandle` gives the submitter the typed r
 
 | Component | Description |
 | --- | --- |
-| [job_queue.py](job_queue.py) | `JobQueue`, the queue. |
+| [job_queue.py](job_queue.py) | `JobQueue`, the public interface of the queue. |
+| [job_board.py](job_board.py) | `JobBoard`, the state the queue, its scheduler and its workers share, and the changes they make to jobs. |
+| [scheduler.py](scheduler.py) | `Scheduler`, the thread that starts jobs, enforces time limits and deletes expired jobs. |
+| [worker_pool.py](worker_pool.py) | `WorkerPool`, the threads that run jobs and decide how each run ends. |
 | [job_handle.py](job_handle.py) | `JobHandle`, a submitted job with its typed result. |
 | [lifecycle.py](lifecycle.py) | `QueueLifecycle`, the phase of a queue. |
 | [orphan_policy.py](orphan_policy.py) | `OrphanPolicy`, what a starting queue does with jobs left running by an ended process. |

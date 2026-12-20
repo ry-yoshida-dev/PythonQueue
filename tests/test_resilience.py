@@ -1,7 +1,9 @@
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 import pytest
 
@@ -20,6 +22,8 @@ from python_queue import (
     QueueLifecycle,
     RetryPolicy,
 )
+from python_queue.execution.job_board import JobBoard
+from python_queue.execution.worker_pool import WorkerPool
 from python_queue.jobs import MAX_DELAY_SECONDS, MAX_PRIORITY
 
 from .support import CallTask, StepTask, wait_until
@@ -54,7 +58,16 @@ def run_until_stopped(payload: int, context: JobContext[int, None]) -> int:
     return 0
 
 
-@pytest.mark.parametrize("function", [exit_process, raise_undecodable])
+class UnreadableError(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no message")
+
+
+def raise_unreadable(payload: int, context: JobContext[int, None]) -> int:
+    raise UnreadableError
+
+
+@pytest.mark.parametrize("function", [exit_process, raise_undecodable, raise_unreadable])
 def test_a_worker_survives_any_error_of_a_task(
     store: JobStore, function: Callable[[int, JobContext[int, None]], int], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -70,7 +83,7 @@ def test_a_worker_survives_any_error_of_a_task(
 
 
 def test_the_end_of_a_job_is_stored_again_after_a_store_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(JobQueue, "STORE_ERROR_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(JobBoard, "STORE_ERROR_RETRY_SECONDS", 0.001)
     task: StepTask = StepTask()
     with JobQueue(FaultyStore(2)) as queue:
         queue.register(task)
@@ -81,9 +94,9 @@ def test_the_end_of_a_job_is_stored_again_after_a_store_error(monkeypatch: pytes
 
 
 def test_a_persistent_store_error_reaches_the_waiter_and_frees_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(JobQueue, "STORE_ERROR_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(JobBoard, "STORE_ERROR_RETRY_SECONDS", 0.001)
     task: StepTask = StepTask()
-    with JobQueue(FaultyStore(JobQueue.STORE_ATTEMPTS)) as queue:
+    with JobQueue(FaultyStore(WorkerPool.STORE_ATTEMPTS)) as queue:
         queue.register(task)
         with pytest.raises(sqlite3.OperationalError):
             _ = queue.submit(task, 1).result(5)
@@ -261,3 +274,128 @@ def test_orphans_of_a_stopped_queue_are_read_from_the_store(store: JobStore) -> 
     assert handle.job == store.get(handle.job_id)
     proceed.set()
     assert queue.stop(5)
+
+
+def test_undecodable_progress_messages_are_escaped(store: JobStore) -> None:
+    def report(payload: int, context: JobContext[int, None]) -> int:
+        context.report_progress(1, message="file \udcff")
+        return payload
+
+    task: CallTask = CallTask("reporting", report)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        handle: JobHandle[int] = queue.submit(task, 1)
+        assert handle.result(5) == 1
+        assert handle.job.progress.message == "file \\udcff"
+
+
+def test_counts_too_large_to_store_fail_the_job(store: JobStore) -> None:
+    def report(payload: int, context: JobContext[int, None]) -> int:
+        context.report_progress(2**63)
+        return payload
+
+    task: CallTask = CallTask("reporting", report)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        with pytest.raises(JobFailedError, match="must not exceed"):
+            _ = queue.submit(task, 1).result(5)
+
+
+def test_an_error_storing_progress_does_not_fail_the_job() -> None:
+    class ProgressRefusingStore(MemoryJobStore):
+        def update(self, job: Job) -> None:
+            if job.state is JobState.RUNNING and job.progress.completed > 0:
+                raise sqlite3.OperationalError("database is locked")
+            super().update(job)
+
+    def report(payload: int, context: JobContext[int, None]) -> int:
+        context.report_progress(1)
+        return payload
+
+    task: CallTask = CallTask("reporting", report)
+    with JobQueue(ProgressRefusingStore(), progress_save_interval_seconds=0) as queue:
+        queue.register(task)
+        assert queue.submit(task, 1).result(5) == 1
+
+
+@pytest.mark.parametrize("kind", [JobEventKind.STARTED, JobEventKind.FINISHED])
+def test_a_listener_that_exits_does_not_end_a_thread_of_the_queue(kind: JobEventKind) -> None:
+    def leave(event: JobEvent) -> None:
+        if event.kind is kind:
+            sys.exit(1)
+
+    task: StepTask = StepTask()
+    with JobQueue(MemoryJobStore()) as queue:
+        queue.register(task)
+        _ = queue.subscribe(leave)
+        for payload in (1, 2, 3):
+            assert queue.submit(task, payload).result(5) == payload
+
+
+def test_an_error_after_an_interruption_is_kept_and_logged(store: JobStore, caplog: pytest.LogCaptureFixture) -> None:
+    def fail_when_stopped(payload: int, context: JobContext[int, None]) -> int:
+        _ = run_until_stopped(payload, context)
+        raise KeyError("cleanup")
+
+    task: CallTask = CallTask("failing", fail_when_stopped)
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    queue.start()
+    handle: JobHandle[int] = queue.submit(task, 0)
+    wait_until(lambda: handle.job.state is JobState.RUNNING)
+    assert queue.stop(5)
+    job: Job = handle.job
+    assert job.state is JobState.QUEUED and job.failure_count == 0
+    assert job.failure is not None and job.failure.error_type == "builtins.KeyError"
+    assert "asked to stop" in caplog.text
+
+
+def test_stop_checks_its_timeout_and_accepts_an_endless_one() -> None:
+    queue: JobQueue = JobQueue(MemoryJobStore())
+    queue.start()
+    for timeout_seconds in (-1.0, float("nan")):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            _ = queue.stop(timeout_seconds)
+    assert queue.stop(float("inf"))
+
+
+@pytest.mark.parametrize("is_cancelled_by_stop", [False, True])
+def test_a_cancellation_outlives_the_queue(store: JobStore, is_cancelled_by_stop: bool) -> None:
+    proceed: threading.Event = threading.Event()
+    runs: list[int] = []
+
+    def wait(payload: int, context: JobContext[int, None]) -> int:
+        runs.append(payload)
+        _ = proceed.wait(5)
+        return payload
+
+    task: CallTask = CallTask("waiting", wait)
+    old: JobQueue = JobQueue(store)
+    old.register(task)
+    old.start()
+    handle: JobHandle[int] = old.submit(task, 1)
+    wait_until(lambda: runs == [1])
+    if not is_cancelled_by_stop:
+        assert handle.cancel().is_cancel_requested
+    assert not old.stop(0, is_cancelling_running=is_cancelled_by_stop)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        assert queue.get(handle.job_id).state is JobState.CANCELLED
+    proceed.set()
+    assert old.stop(5)
+    assert runs == [1]
+
+
+def test_a_job_orphaned_too_often_fails(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    handle: JobHandle[int] = queue.submit(task, 1)
+    assert queue.stop()
+    states: list[JobState] = []
+    for _ in range(3):
+        # As a process that ended during the run leaves it.
+        store.update(replace(queue.get(handle.job_id), state=JobState.RUNNING))
+        with JobQueue(store, max_orphan_requeues=2) as successor:
+            states.append(successor.get(handle.job_id).state)
+    assert states == [JobState.QUEUED, JobState.QUEUED, JobState.FAILED]

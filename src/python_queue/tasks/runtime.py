@@ -35,7 +35,7 @@ class JobRuntime(Protocol):
     @property
     def is_stop_requested(self) -> bool:
         """
-        Whether the job is asked to return early, because it is cancelled or interrupted.
+        Whether the job is asked to return early, because it is cancelled, interrupted or over its time limit.
 
         Returns
         -------

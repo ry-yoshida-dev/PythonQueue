@@ -1,8 +1,9 @@
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from os import PathLike
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from ...exceptions import JobNotFoundError
 from ...jobs import Job, JobDraft, JobFailure, JobId, JobOrder, JobProgress, JobQuery, JobState
@@ -14,7 +15,7 @@ _MICROSECOND: timedelta = timedelta(microseconds=1)
 _COLUMNS: str = (
     "sequence, job_id, task_name, payload, label, state, priority, is_preemptible, failure_count, created_at, "
     + "available_at, started_at, finished_at, progress_completed, progress_total, progress_message, result, "
-    + "failure_type, failure_message, failure_traceback"
+    + "failure_type, failure_message, failure_traceback, is_cancel_requested, orphan_count"
 )
 
 
@@ -23,11 +24,12 @@ class SqliteJobStore(JobStore):
     Keeps jobs in an SQLite database file, so queued jobs and history survive a restart.
 
     The database uses write-ahead logging and stores times as microseconds since the Unix epoch, read back in UTC.
-    Its layout is versioned with ``PRAGMA user_version``; a database written by a newer layout is refused.
-    One queue at a time may use a file, even across processes.
+    Its layout is versioned with ``PRAGMA user_version``; an older database is upgraded when
+    opened, and one written by a newer layout is refused. One queue at a time may use a file, so the store locks it
+    until closed: no other connection, not even a reading one, can use it meanwhile.
     """
 
-    SCHEMA_VERSION: ClassVar[int] = 1
+    SCHEMA_VERSION: ClassVar[int] = 2
 
     def __init__(self, path: str | PathLike[str]) -> None:
         """
@@ -40,14 +42,22 @@ class SqliteJobStore(JobStore):
 
         Raises
         ------
+        sqlite3.OperationalError
+            If another store, e.g. of another process, has the file open.
         sqlite3.DatabaseError
             If the file is not an SQLite database, or its layout is newer than ``SCHEMA_VERSION``.
         """
         self._connection: sqlite3.Connection = sqlite3.connect(path, check_same_thread=False, autocommit=True)
         self._connection.row_factory = sqlite3.Row
-        self._connection.execute("PRAGMA journal_mode = WAL")
-        self._connection.execute("PRAGMA synchronous = NORMAL")
-        self._create_schema()
+        try:
+            self._connection.execute("PRAGMA locking_mode = EXCLUSIVE")
+            self._connection.execute("PRAGMA journal_mode = WAL")
+            self._connection.execute("PRAGMA synchronous = NORMAL")
+            with self._transaction("EXCLUSIVE"):
+                self._prepare_schema()
+        except BaseException:
+            self._connection.close()
+            raise
 
     def insert(self, draft: JobDraft) -> Job:
         """
@@ -89,19 +99,7 @@ class SqliteJobStore(JobStore):
         sequence: int | None = cursor.lastrowid
         if sequence is None:
             raise sqlite3.DatabaseError("SQLite returned no row identifier for the inserted job.")
-        return Job(
-            job_id=draft.job_id,
-            task_name=draft.task_name,
-            payload=draft.payload,
-            label=draft.label,
-            state=JobState.QUEUED,
-            priority=draft.priority,
-            is_preemptible=draft.is_preemptible,
-            sequence=sequence,
-            failure_count=0,
-            created_at=draft.created_at,
-            available_at=draft.available_at,
-        )
+        return draft.to_job(sequence)
 
     def get(self, job_id: JobId) -> Job | None:
         """
@@ -233,7 +231,7 @@ class SqliteJobStore(JobStore):
             "UPDATE jobs SET task_name = ?, payload = ?, label = ?, state = ?, priority = ?, is_preemptible = ?, "
             + "failure_count = ?, created_at = ?, available_at = ?, started_at = ?, finished_at = ?, "
             + "progress_completed = ?, progress_total = ?, progress_message = ?, result = ?, failure_type = ?, "
-            + "failure_message = ?, failure_traceback = ? WHERE job_id = ?",
+            + "failure_message = ?, failure_traceback = ?, is_cancel_requested = ?, orphan_count = ? WHERE job_id = ?",
             (
                 job.task_name,
                 job.payload,
@@ -253,6 +251,8 @@ class SqliteJobStore(JobStore):
                 None if failure is None else failure.error_type,
                 None if failure is None else failure.message,
                 None if failure is None else failure.traceback,
+                job.is_cancel_requested,
+                job.orphan_count,
                 job.job_id,
             ),
         )
@@ -261,20 +261,31 @@ class SqliteJobStore(JobStore):
 
     def delete(self, job_ids: Collection[JobId]) -> None:
         """
-        Remove jobs; unknown identifiers are ignored.
+        Remove jobs, all or none of them; unknown identifiers are ignored.
 
         Parameters
         ----------
         job_ids : Collection[JobId]
             Jobs to remove.
         """
-        self._connection.executemany("DELETE FROM jobs WHERE job_id = ?", [(job_id,) for job_id in job_ids])
+        with self._transaction("IMMEDIATE"):
+            self._connection.executemany("DELETE FROM jobs WHERE job_id = ?", [(job_id,) for job_id in job_ids])
 
     def close(self) -> None:
         """Close the database connection."""
         self._connection.close()
 
-    def _create_schema(self) -> None:
+    @contextmanager
+    def _transaction(self, mode: Literal["IMMEDIATE", "EXCLUSIVE"]) -> Generator[None]:
+        self._connection.execute(f"BEGIN {mode}")
+        try:
+            yield
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
+        self._connection.execute("COMMIT")
+
+    def _prepare_schema(self) -> None:
         version: int = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
         if version > self.SCHEMA_VERSION:
             raise sqlite3.DatabaseError(
@@ -282,9 +293,15 @@ class SqliteJobStore(JobStore):
             )
         if version == self.SCHEMA_VERSION:
             return
-        self._connection.executescript(
-            f"""
-            BEGIN;
+        if version == 0:
+            self._create_first_layout()
+        self._connection.execute("ALTER TABLE jobs ADD COLUMN is_cancel_requested INTEGER NOT NULL DEFAULT 0")
+        self._connection.execute("ALTER TABLE jobs ADD COLUMN orphan_count INTEGER NOT NULL DEFAULT 0")
+        self._connection.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
+
+    def _create_first_layout(self) -> None:
+        self._connection.execute(
+            """
             CREATE TABLE jobs (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id TEXT NOT NULL UNIQUE,
@@ -306,14 +323,15 @@ class SqliteJobStore(JobStore):
                 failure_type TEXT,
                 failure_message TEXT,
                 failure_traceback TEXT
-            );
-            CREATE INDEX jobs_run_order ON jobs (state, task_name, priority DESC, sequence);
-            CREATE INDEX jobs_availability ON jobs (state, available_at, task_name);
-            CREATE INDEX jobs_finished_at ON jobs (finished_at);
-            PRAGMA user_version = {self.SCHEMA_VERSION};
-            COMMIT;
+            )
             """
         )
+        for index in (
+            "jobs_run_order ON jobs (state, task_name, priority DESC, sequence)",
+            "jobs_availability ON jobs (state, available_at, task_name)",
+            "jobs_finished_at ON jobs (finished_at)",
+        ):
+            self._connection.execute(f"CREATE INDEX {index}")
 
     def _job_from_row(self, row: sqlite3.Row) -> Job:
         failure_type: str | None = row["failure_type"]
@@ -343,6 +361,8 @@ class SqliteJobStore(JobStore):
                 message=str(row["failure_message"]),
                 traceback=str(row["failure_traceback"]),
             ),
+            is_cancel_requested=bool(row["is_cancel_requested"]),
+            orphan_count=int(row["orphan_count"]),
         )
 
     @staticmethod

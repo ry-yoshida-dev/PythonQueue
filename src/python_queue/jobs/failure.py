@@ -1,6 +1,8 @@
 import traceback
 from dataclasses import dataclass
 
+from .text import to_storable
+
 
 @dataclass(frozen=True)
 class JobFailure:
@@ -36,14 +38,13 @@ class JobFailure:
         JobFailure
             Description of ``error`` with its traceback.
         """
-        # Messages may hold lone surrogates, e.g. from undecodable file names, which stores cannot write as UTF-8.
         error_class: type[BaseException] = type(error)
+        try:
+            message: str = str(error)
+        except Exception:  # The class may be faulty; its error must not hide the one to describe.
+            message = "<the message could not be read>"
         return cls(
             error_type=f"{error_class.__module__}.{error_class.__qualname__}",
-            message=cls._to_storable(str(error)),
-            traceback=cls._to_storable("".join(traceback.format_exception(error))),
+            message=to_storable(message),
+            traceback=to_storable("".join(traceback.format_exception(error))),
         )
-
-    @staticmethod
-    def _to_storable(text: str) -> str:
-        return text.encode(errors="backslashreplace").decode()

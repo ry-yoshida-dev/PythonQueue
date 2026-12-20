@@ -123,7 +123,7 @@ class JobStore(ABC):
     @abstractmethod
     def delete(self, job_ids: Collection[JobId]) -> None:
         """
-        Remove jobs; unknown identifiers are ignored.
+        Remove jobs, all or none of them; unknown identifiers are ignored.
 
         Parameters
         ----------
