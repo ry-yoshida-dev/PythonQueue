@@ -3,7 +3,8 @@
 ## Overview
 
 Embeddable job queue: the job model, tasks, stores, the queue that schedules and runs jobs, its events and its web
-interface. The package root exports everything but the web interface, which needs the `web` extra.
+interface. The package root exports everything but the web interface, which needs the `web` extra;
+`PydanticSerializer` needs the `pydantic` extra once it is imported.
 
 ## Components
 

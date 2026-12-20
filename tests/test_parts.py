@@ -1,7 +1,18 @@
 import pytest
+from pydantic import BaseModel, Field
 
-from python_queue import JobProgress, JsonValue, NoneSerializer, RetryPolicy, StandardJsonSerializer
-from python_queue.serialization.serializers.pydantic import PydanticSerializer
+from python_queue import (
+    JobProgress,
+    JsonValue,
+    NoneSerializer,
+    PydanticSerializer,
+    RetryPolicy,
+    StandardJsonSerializer,
+)
+
+
+class Aliased(BaseModel):
+    user_id: int = Field(alias="userId")
 
 
 def test_standard_json_round_trips_and_rejects_nan() -> None:
@@ -12,6 +23,8 @@ def test_standard_json_round_trips_and_rejects_nan() -> None:
         _ = serializer.encode(float("nan"))
     with pytest.raises(ValueError):
         _ = serializer.decode("{")
+    with pytest.raises(ValueError, match="NaN"):
+        _ = serializer.decode("[NaN]")
 
 
 def test_none_serializer_accepts_only_null() -> None:
@@ -27,6 +40,13 @@ def test_pydantic_serializer_validates() -> None:
     assert serializer.decode(serializer.encode([1, 2])) == [1, 2]
     with pytest.raises(ValueError):
         _ = serializer.decode('["a"]')
+
+
+def test_pydantic_serializer_round_trips_aliases() -> None:
+    serializer: PydanticSerializer[Aliased] = PydanticSerializer(Aliased)
+    value: Aliased = Aliased(userId=1)
+    assert serializer.encode(value) == '{"userId":1}'
+    assert serializer.decode(serializer.encode(value)) == value
 
 
 def test_retry_policy_backs_off_up_to_a_limit() -> None:

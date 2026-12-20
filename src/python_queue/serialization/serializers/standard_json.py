@@ -1,5 +1,5 @@
 import json
-from typing import cast
+from typing import NoReturn, cast
 
 from ..json_value import JsonValue
 from ..serializer import Serializer
@@ -46,7 +46,11 @@ class StandardJsonSerializer(Serializer[JsonValue]):
         Raises
         ------
         ValueError
-            If ``text`` is not valid JSON.
+            If ``text`` is not valid JSON, e.g. holds ``NaN``.
         """
         # json.loads only ever builds JSON values, which its signature cannot express.
-        return cast(JsonValue, json.loads(text))
+        return cast(JsonValue, json.loads(text, parse_constant=self._refuse_constant))
+
+    @staticmethod
+    def _refuse_constant(name: str) -> NoReturn:
+        raise ValueError(f"{name} is not valid JSON.")

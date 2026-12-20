@@ -8,6 +8,8 @@ class PydanticSerializer[T](Serializer[T]):
     Serializer of any type Pydantic can validate: models, dataclasses, typed dicts, lists of them and so on.
 
     Needs the ``pydantic`` extra. Decoding validates the text, so payloads received from clients are checked.
+    Fields with an alias are written under it, as validation expects; a model whose serialization alias differs from its
+    validation alias cannot be read back.
     """
 
     def __init__(self, value_type: type[T]) -> None:
@@ -35,7 +37,7 @@ class PydanticSerializer[T](Serializer[T]):
         str
             JSON text.
         """
-        return self._adapter.dump_json(value).decode()
+        return self._adapter.dump_json(value, by_alias=True).decode()
 
     def decode(self, text: str, /) -> T:
         """
