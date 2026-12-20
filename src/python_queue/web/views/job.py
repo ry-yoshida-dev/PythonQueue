@@ -16,6 +16,7 @@ class JobView(BaseModel):
     state: JobState
     priority: int
     is_preemptible: bool
+    is_cancel_requested: bool
     sequence: int
     failure_count: int
     created_at: datetime
@@ -47,6 +48,7 @@ class JobView(BaseModel):
             state=job.state,
             priority=job.priority,
             is_preemptible=job.is_preemptible,
+            is_cancel_requested=job.is_cancel_requested,
             sequence=job.sequence,
             failure_count=job.failure_count,
             created_at=job.created_at,

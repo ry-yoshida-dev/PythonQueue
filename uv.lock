@@ -7,7 +7,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-13T01:28:16.225085Z"
+exclude-newer = "2026-12-13T02:08:28.039062Z"
 exclude-newer-span = "P7D"
 
 [[package]]
@@ -565,7 +565,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastapi", marker = "extra == 'web'", specifier = ">=0.115" },
+    { name = "fastapi", marker = "extra == 'web'", specifier = ">=0.145" },
     { name = "pydantic", marker = "extra == 'pydantic'", specifier = ">=2" },
     { name = "pydantic", marker = "extra == 'web'", specifier = ">=2" },
 ]

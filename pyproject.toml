@@ -21,7 +21,7 @@ dependencies = []
 
 [project.optional-dependencies]
 pydantic = ["pydantic>=2"]
-web = ["fastapi>=0.115", "pydantic>=2"]
+web = ["fastapi>=0.145", "pydantic>=2"]
 
 [project.urls]
 Homepage = "https://github.com/ry-yoshida-dev/PythonQueue"

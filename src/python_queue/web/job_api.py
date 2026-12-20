@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, WebSocket, status
 
 from ..dispatch import AsyncioLoopDispatcher
 from ..events import Subscription
-from ..exceptions import InvalidPayloadError, JobNotFoundError, JobStateError, QueueStoppedError, UnknownTaskError
+from ..exceptions import JobNotFoundError, JobStateError, QueueStoppedError, UnknownTaskError
 from ..execution import JobQueue
 from ..jobs import MAX_STORED_INTEGER, Job, JobId, JobOrder, JobQuery, JobState
 from .event_stream import JobEventStream
@@ -30,6 +30,7 @@ class JobApi:
     - ``GET /jobs/{job_id}``: one job.
     - ``GET /jobs/{job_id}/result``: result of a succeeded job, as stored JSON.
     - ``POST /jobs/{job_id}/cancel``: cancel a job.
+    - ``POST /jobs/{job_id}/retry``: queue a failed or cancelled job of a submittable task again.
     - ``PUT /jobs/{job_id}/priority``: change the priority of a job.
     - ``WS /events``: every later change as a ``JobEventView``, keeping only the latest per job for slow clients;
       connect before listing jobs so no change is missed.
@@ -65,6 +66,7 @@ class JobApi:
             responses={200: {"content": {"application/json": {}}}},
         )
         self._router.add_api_route("/jobs/{job_id}/cancel", self.cancel, methods=["POST"])
+        self._router.add_api_route("/jobs/{job_id}/retry", self.retry, methods=["POST"])
         self._router.add_api_route("/jobs/{job_id}/priority", self.set_priority, methods=["PUT"])
         self._router.add_api_websocket_route("/events", self.stream_events)
 
@@ -149,15 +151,14 @@ class JobApi:
         Raises
         ------
         HTTPException
-            403 if the task does not accept jobs from clients, 422 for a payload it cannot read, 503 once the queue
-            stops.
+            403 if the task does not accept jobs from clients, 422 for a payload it cannot read or a text that cannot
+            be stored, 503 once the queue stops.
         """
-        if request.task_name not in self._submittable_task_names:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, f"The task {request.task_name!r} is not submittable.")
+        self._require_submittable(request.task_name)
         try:
             job: Job = self._queue.submit_encoded(
                 request.task_name,
-                json.dumps(request.payload, ensure_ascii=False),
+                json.dumps(request.payload, ensure_ascii=False, allow_nan=False),
                 priority=request.priority,
                 label=request.label,
                 is_preemptible=request.is_preemptible,
@@ -165,7 +166,7 @@ class JobApi:
             )
         except UnknownTaskError as error:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
-        except InvalidPayloadError as error:
+        except ValueError as error:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
         except QueueStoppedError as error:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error)) from error
@@ -240,6 +241,36 @@ class JobApi:
         except JobNotFoundError as error:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
 
+    def retry(self, job_id: str) -> JobView:
+        """
+        Queue a failed or cancelled job again.
+
+        Parameters
+        ----------
+        job_id : str
+            Identifier of the job.
+
+        Returns
+        -------
+        JobView
+            Queued job.
+
+        Raises
+        ------
+        HTTPException
+            403 if the task does not accept jobs from clients, 404 if no job has the identifier, 409 if it has neither
+            failed nor been cancelled, 503 once the queue stops.
+        """
+        self._require_submittable(self._find(job_id).task_name)
+        try:
+            return JobView.of(self._queue.retry(JobId(job_id)))
+        except JobNotFoundError as error:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
+        except JobStateError as error:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+        except QueueStoppedError as error:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error)) from error
+
     def set_priority(self, job_id: str, change: PriorityChange) -> JobView:
         """
         Change the priority of a job.
@@ -293,6 +324,10 @@ class JobApi:
         for task in done:
             if not task.cancelled() and (error := task.exception()) is not None:
                 LOGGER.debug("The event WebSocket closed with an error.", exc_info=error)
+
+    def _require_submittable(self, task_name: str) -> None:
+        if task_name not in self._submittable_task_names:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"The task {task_name!r} is not submittable.")
 
     def _find(self, job_id: str) -> Job:
         try:
