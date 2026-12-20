@@ -1,18 +1,8 @@
 import threading
-import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from types import MappingProxyType
 
-from python_queue import JobContext, RetryPolicy, Serializer, Task
-from python_queue.serialization.serializers.pydantic import PydanticSerializer
-
-
-def wait_until(condition: Callable[[], bool], timeout_seconds: float = 5.0) -> None:
-    deadline: float = time.monotonic() + timeout_seconds
-    while not condition():
-        if time.monotonic() > deadline:
-            raise TimeoutError("The condition did not hold in time.")
-        time.sleep(0.005)
+from python_queue import JobContext, PydanticSerializer, Serializer, Task
 
 
 class StepTask(Task[int, int, int]):
@@ -95,74 +85,3 @@ class StepTask(Task[int, int, int]):
             context.replace_payload(remaining - 1)
             done += 1
         return done
-
-
-class FlakyTask(Task[int, str, None]):
-    """Fails until it has run ``payload`` times."""
-
-    def __init__(self, retry_policy: RetryPolicy, error_type: type[Exception] = ConnectionError) -> None:
-        self._retry_policy: RetryPolicy = retry_policy
-        self._error_type: type[Exception] = error_type
-        self.attempts: list[int] = []
-
-    @property
-    def name(self) -> str:
-        return "flaky"
-
-    @property
-    def payload_serializer(self) -> Serializer[int]:
-        return PydanticSerializer(int)
-
-    @property
-    def result_serializer(self) -> Serializer[str]:
-        return PydanticSerializer(str)
-
-    @property
-    def retry_policy(self) -> RetryPolicy:
-        return self._retry_policy
-
-    def run(self, payload: int, context: JobContext[int, None]) -> str:
-        self.attempts.append(context.attempt_number)
-        if context.attempt_number < payload:
-            raise self._error_type(f"attempt {context.attempt_number}")
-        return f"done after {context.attempt_number}"
-
-
-class CallTask(Task[int, int, None]):
-    """Runs a function given by the test."""
-
-    def __init__(
-        self,
-        name: str,
-        function: Callable[[int, JobContext[int, None]], int],
-        *,
-        resources: Mapping[str, int] = MappingProxyType({}),
-        retry_policy: RetryPolicy | None = None,
-    ) -> None:
-        self._name: str = name
-        self._function: Callable[[int, JobContext[int, None]], int] = function
-        self._resources: Mapping[str, int] = resources
-        self._retry_policy: RetryPolicy = retry_policy or RetryPolicy()
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def payload_serializer(self) -> Serializer[int]:
-        return PydanticSerializer(int)
-
-    @property
-    def result_serializer(self) -> Serializer[int]:
-        return PydanticSerializer(int)
-
-    @property
-    def resources(self) -> Mapping[str, int]:
-        return self._resources
-
-    @property
-    def retry_policy(self) -> RetryPolicy:
-        return self._retry_policy
-
-    def run(self, payload: int, context: JobContext[int, None]) -> int:
-        return self._function(payload, context)
