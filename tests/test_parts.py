@@ -1,5 +1,5 @@
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from python_queue import (
     JobProgress,
@@ -13,6 +13,17 @@ from python_queue import (
 
 class Aliased(BaseModel):
     user_id: int = Field(alias="userId")
+
+
+class Measurement(BaseModel):
+    values: dict[str, list[float | None]]
+
+
+class NamedInfinity(BaseModel):
+    model_config = ConfigDict(ser_json_inf_nan="strings")
+
+    value: float
+    note: str | None = None
 
 
 def test_standard_json_round_trips_and_rejects_nan() -> None:
@@ -46,6 +57,23 @@ def test_pydantic_serializer_round_trips_aliases() -> None:
     serializer: PydanticSerializer[Aliased] = PydanticSerializer(Aliased)
     value: Aliased = Aliased(userId=1)
     assert serializer.encode(value) == '{"userId":1}'
+    assert serializer.decode(serializer.encode(value)) == value
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_pydantic_serializer_refuses_numbers_json_cannot_express(number: float) -> None:
+    with pytest.raises(ValueError, match="NaN"):
+        _ = PydanticSerializer(float).encode(number)
+    serializer: PydanticSerializer[Measurement] = PydanticSerializer(Measurement)
+    with pytest.raises(ValueError, match="NaN"):
+        _ = serializer.encode(Measurement(values={"a": [1.0, None], "b": [None, number]}))
+    finite: Measurement = Measurement(values={"null": [1.0, None]})
+    assert serializer.decode(serializer.encode(finite)) == finite
+
+
+def test_pydantic_serializer_keeps_infinities_a_model_writes_as_text() -> None:
+    serializer: PydanticSerializer[NamedInfinity] = PydanticSerializer(NamedInfinity)
+    value: NamedInfinity = NamedInfinity(value=float("inf"))
     assert serializer.decode(serializer.encode(value)) == value
 
 
