@@ -1,0 +1,59 @@
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "python-queue"
+version = "0.0.1"
+authors = [
+  { name = "Ryuto Yoshida" },
+]
+description = "Embeddable job queue with priorities, preemption, resource limits, retries, progress, persistence and a web API."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = []
+
+[project.optional-dependencies]
+pydantic = ["pydantic>=2"]
+web = ["fastapi>=0.115", "pydantic>=2"]
+
+[project.urls]
+Homepage = "https://github.com/ry-yoshida-dev/PythonQueue"
+"Bug Tracker" = "https://github.com/ry-yoshida-dev/PythonQueue/issues"
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx2", "mypy>=1.15", "basedpyright>=1.29", "ruff>=0.11"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "D", "ANN", "ISC001", "ISC002", "PGH003"]
+# Modules, packages and magic methods are described by the README files and their classes.
+ignore = ["D100", "D104", "D105"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D100", "D101", "D102", "D103", "D104"]
+
+[tool.uv]
+exclude-newer = "7 days"
