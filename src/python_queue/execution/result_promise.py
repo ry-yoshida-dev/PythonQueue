@@ -1,4 +1,5 @@
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
+from contextlib import suppress
 
 from ..exceptions import JobCancelledError, JobFailedError, JobStateError, QueueStoppedError
 from ..jobs import Job, JobState
@@ -7,7 +8,11 @@ from .settler import Settler
 
 
 class ResultPromise[ResultT](Settler):
-    """Future of the result of one submitted job, settled by the queue when the job finishes."""
+    """
+    Future of the result of one submitted job, settled by the queue when the job finishes.
+
+    Several threads may settle it at once; the first one decides the outcome and the others change nothing.
+    """
 
     def __init__(self, serializer: Serializer[ResultT]) -> None:
         """
@@ -41,9 +46,9 @@ class ResultPromise[ResultT](Settler):
             case JobState.SUCCEEDED if job.result is not None:
                 self._resolve(job.result)
             case JobState.FAILED:
-                self.future.set_exception(JobFailedError(job))
+                self._reject(JobFailedError(job))
             case JobState.CANCELLED:
-                self.future.set_exception(JobCancelledError(job))
+                self._reject(JobCancelledError(job))
             case JobState.SUCCEEDED | JobState.QUEUED | JobState.RUNNING:
                 raise JobStateError(job, "settle the result of")
 
@@ -56,18 +61,21 @@ class ResultPromise[ResultT](Settler):
         error : Exception
             Error of the store.
         """
-        if not self.future.done():
-            self.future.set_exception(error)
+        self._reject(error)
 
     def abandon(self) -> None:
         """Fail the future because the queue stopped first; the job stays in the store."""
-        if not self.future.done():
-            self.future.set_exception(QueueStoppedError("The queue stopped before the job finished."))
+        self._reject(QueueStoppedError("The queue stopped before the job finished."))
 
     def _resolve(self, result_text: str) -> None:
         try:
             result: ResultT = self._serializer.decode(result_text)
         except Exception as error:  # A serializer may be faulty; its error belongs to whoever waits.
-            self.future.set_exception(error)
+            self._reject(error)
         else:
-            self.future.set_result(result)
+            with suppress(InvalidStateError):
+                self.future.set_result(result)
+
+    def _reject(self, error: Exception) -> None:
+        with suppress(InvalidStateError):
+            self.future.set_exception(error)

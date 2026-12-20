@@ -3,7 +3,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 
@@ -20,6 +22,7 @@ from python_queue import (
     JobStore,
     MemoryJobStore,
     QueueLifecycle,
+    QueueStoppedError,
     RetryPolicy,
 )
 from python_queue.execution.job_board import JobBoard
@@ -399,6 +402,152 @@ def test_a_job_orphaned_too_often_fails(store: JobStore) -> None:
         with JobQueue(store, max_orphan_requeues=2) as successor:
             states.append(successor.get(handle.job_id).state)
     assert states == [JobState.QUEUED, JobState.QUEUED, JobState.FAILED]
+
+
+def test_a_callback_of_a_future_may_wait_for_another_thread_that_uses_the_queue(store: JobStore) -> None:
+    is_blocked: list[bool] = []
+    called: threading.Event = threading.Event()
+    task: StepTask = StepTask()
+    with JobQueue(store) as queue:
+        queue.register(task)
+
+        def use_queue_elsewhere(_: Future[int]) -> None:
+            other: threading.Thread = threading.Thread(target=queue.list_jobs, daemon=True)
+            other.start()
+            other.join(2)
+            is_blocked.append(other.is_alive())
+            called.set()
+
+        finished: JobHandle[int] = queue.submit(task, 1, delay_seconds=0.05)
+        finished.future.add_done_callback(use_queue_elsewhere)
+        assert called.wait(5)
+        called.clear()
+        cancelled: JobHandle[int] = queue.submit(task, 1, delay_seconds=60)
+        cancelled.future.add_done_callback(use_queue_elsewhere)
+        _ = cancelled.cancel()
+        assert called.wait(5)
+        called.clear()
+        abandoned: JobHandle[int] = queue.submit(task, 1, delay_seconds=60)
+        abandoned.future.add_done_callback(use_queue_elsewhere)
+    assert called.wait(5)
+    assert is_blocked == [False, False, False]
+
+
+def test_stop_settles_every_waiter_though_a_callback_uses_the_queue(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    handles: list[JobHandle[int]] = [queue.submit(task, payload) for payload in range(3)]
+
+    def cancel_next(_future: Future[int]) -> None:
+        _ = handles[1].cancel()
+
+    handles[0].future.add_done_callback(cancel_next)
+    assert queue.stop()
+    for handle in handles:
+        with pytest.raises(QueueStoppedError):
+            _ = handle.result(0)
+        assert handle.job.state is JobState.QUEUED
+
+
+def test_jobs_are_settled_once_the_queue_is_idle(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    with JobQueue(store, worker_count=4) as queue:
+        queue.register(task)
+        for _ in range(50):
+            handles: list[JobHandle[int]] = [queue.submit(task, 0) for _ in range(4)]
+            assert queue.wait_until_idle(5)
+            assert all(handle.is_done for handle in handles)
+
+
+def test_a_shorter_stop_does_not_cut_a_longer_one_short(store: JobStore) -> None:
+    proceed: threading.Event = threading.Event()
+    task: CallTask = CallTask("waiting", lambda payload, context: payload if proceed.wait(5) else -1)
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    queue.start()
+    handle: JobHandle[int] = queue.submit(task, 7)
+    wait_until(lambda: handle.job.state is JobState.RUNNING)
+    results: list[bool] = []
+    longer: threading.Thread = threading.Thread(target=lambda: results.append(queue.stop(10)))
+    longer.start()
+    wait_until(lambda: queue.lifecycle is QueueLifecycle.STOPPING)
+    assert not queue.stop(0)
+    proceed.set()
+    longer.join(5)
+    assert results == [True]
+    assert handle.result(0) == 7
+    assert handle.job.state is JobState.SUCCEEDED
+    assert queue.lifecycle is QueueLifecycle.STOPPED
+
+
+def test_a_queue_whose_threads_cannot_start_is_stopped(store: JobStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    start: Callable[[threading.Thread], None] = threading.Thread.start
+
+    def refuse_second_worker(thread: threading.Thread) -> None:
+        if thread.name.endswith("worker-2"):
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refuse_second_worker)
+    task: StepTask = StepTask()
+    queue: JobQueue = JobQueue(store, worker_count=2, thread_name="refused")
+    queue.register(task)
+    handle: JobHandle[int] = queue.submit(task, 1)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        queue.start()
+    assert queue.lifecycle is QueueLifecycle.STOPPED
+    with pytest.raises(QueueStoppedError):
+        _ = handle.result(0)
+    assert handle.job.state is JobState.QUEUED
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("refused")]
+
+
+def test_a_job_left_running_can_be_cancelled_before_the_start(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    old: JobQueue = JobQueue(store)
+    old.register(task)
+    job_id = old.submit(task, 1).job_id
+    assert old.stop()
+    # As a process that ended during the run leaves it.
+    store.update(replace(old.get(job_id), state=JobState.RUNNING))
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    assert queue.cancel(job_id).state is JobState.CANCELLED
+    with queue:
+        assert queue.wait_until_idle(5)
+        assert queue.get(job_id).state is JobState.CANCELLED
+    assert task.starts == []
+
+
+def test_a_job_whose_end_could_not_be_stored_can_be_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(JobBoard, "STORE_ERROR_RETRY_SECONDS", 0.001)
+    task: StepTask = StepTask()
+    with JobQueue(FaultyStore(WorkerPool.STORE_ATTEMPTS)) as queue:
+        queue.register(task)
+        handle: JobHandle[int] = queue.submit(task, 1)
+        with pytest.raises(sqlite3.OperationalError):
+            _ = handle.result(5)
+        assert handle.job.state is JobState.RUNNING
+        assert handle.cancel().state is JobState.CANCELLED
+
+
+def test_a_stopped_queue_no_longer_changes_the_store(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    queue: JobQueue = JobQueue(store)
+    queue.register(task)
+    handle: JobHandle[int] = queue.submit(task, 1)
+    cancelled: JobHandle[int] = queue.submit(task, 1)
+    _ = cancelled.cancel()
+    assert queue.stop()
+    jobs: list[Job] = queue.list_jobs()
+    with pytest.raises(QueueStoppedError):
+        _ = handle.cancel()
+    with pytest.raises(QueueStoppedError):
+        _ = queue.set_priority(handle.job_id, 5)
+    with pytest.raises(QueueStoppedError):
+        _ = queue.purge(datetime.max.replace(tzinfo=UTC))
+    assert queue.list_jobs() == jobs
 
 
 def test_urgent_jobs_of_one_task_interrupt_together(store: JobStore) -> None:

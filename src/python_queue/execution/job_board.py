@@ -1,5 +1,6 @@
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -29,7 +30,7 @@ class JobBoard:
     """
     State of a queue shared by its public interface, its scheduler and its workers, and the changes they make to jobs.
 
-    Hold ``condition`` while reading or changing anything here, and flush ``outbox`` after releasing it. Only the calls
+    Hold ``condition`` while reading or changing anything here, and call ``flush`` after releasing it. Only the calls
     of running tasks (``record_progress``, ``replace_payload`` and ``deliver``) do both themselves.
     """
 
@@ -70,6 +71,7 @@ class JobBoard:
         self._progress_save_interval_seconds: float = progress_save_interval_seconds
         self._listeners: dict[int, tuple[_Listener, Dispatcher]] = {}
         self._last_listener_key: int = 0
+        self._settlements: deque[Callable[[], None]] = deque()
 
     @property
     def is_idle(self) -> bool:
@@ -95,6 +97,39 @@ class JobBoard:
         """
         if not self.lifecycle.is_accepting:
             raise QueueStoppedError("The queue is stopping or stopped.")
+
+    def require_store(self) -> None:
+        """
+        Refuse changes to stored jobs once the queue stopped, as another queue may use the store by then.
+
+        Raises
+        ------
+        QueueStoppedError
+            If the queue is stopped.
+        """
+        if self.lifecycle is QueueLifecycle.STOPPED:
+            raise QueueStoppedError("The queue is stopped.")
+
+    def flush(self) -> None:
+        """
+        Settle whoever waits for finished jobs, then deliver the events; call it without holding ``condition``.
+
+        Futures run the callbacks of their users, which may wait for other threads that use the queue. A settlement
+        stays listed until it is done, so whatever was finished before this call is settled when it returns, even if
+        another thread flushes at the same time.
+        """
+        while True:
+            with self.condition:
+                if not self._settlements:
+                    break
+                settlement: Callable[[], None] = self._settlements[0]
+            try:
+                settlement()
+            finally:
+                with self.condition:
+                    if self._settlements and self._settlements[0] is settlement:
+                        _ = self._settlements.popleft()
+        self.outbox.flush()
 
     def current(self, job_id: JobId) -> Job:
         """
@@ -176,7 +211,7 @@ class JobBoard:
 
     def finish(self, job: Job) -> None:
         """
-        Store a finished job and tell whoever waits for it.
+        Store a finished job; ``flush`` tells whoever waits for it.
 
         Parameters
         ----------
@@ -187,7 +222,7 @@ class JobBoard:
         self.publish(JobEventKind.FINISHED, job)
         settler: Settler | None = self.settlers.pop(job.job_id, None)
         if settler is not None:
-            settler.settle(job)
+            self._settlements.append(partial(settler.settle, job))
         _ = self.submission_bindings.pop(job.job_id, None)
         self.request_schedule()
 
@@ -207,7 +242,7 @@ class JobBoard:
 
     def give_up(self, job_id: JobId, error: Exception) -> None:
         """
-        Tell whoever waits for a job that its outcome could not be stored.
+        Let ``flush`` tell whoever waits for a job that its outcome could not be stored.
 
         Parameters
         ----------
@@ -218,7 +253,7 @@ class JobBoard:
         """
         settler: Settler | None = self.settlers.pop(job_id, None)
         if settler is not None:
-            settler.fail(error)
+            self._settlements.append(partial(settler.fail, error))
         _ = self.submission_bindings.pop(job_id, None)
         self.request_schedule()
 
@@ -276,9 +311,8 @@ class JobBoard:
         return len(jobs)
 
     def abandon_waiters(self) -> None:
-        """Tell whoever waits for a job that the queue stopped."""
-        for settler in self.settlers.values():
-            settler.abandon()
+        """Let ``flush`` tell whoever waits for a job that the queue stopped."""
+        self._settlements.extend(settler.abandon for settler in self.settlers.values())
         self.settlers.clear()
         self.submission_bindings.clear()
 

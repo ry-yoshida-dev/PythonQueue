@@ -85,7 +85,7 @@ class WorkerPool:
             self._conclude(running, partial(self._end_with_error, running, error))
         else:
             self._conclude(running, partial(self._end_with_result, running, result))
-        self._board.outbox.flush()
+        self._board.flush()
 
     def _conclude(self, running: RunningJob, end: Callable[[], None]) -> None:
         for remaining_attempts in reversed(range(self.STORE_ATTEMPTS)):

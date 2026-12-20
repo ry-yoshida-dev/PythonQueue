@@ -163,3 +163,11 @@ def test_dependencies_of_the_application_guard_the_event_websocket(queue: JobQue
             pass
         with pytest.raises(WebSocketDisconnect), client.websocket_connect("/events"):
             pass
+
+
+def test_a_stopped_queue_refuses_changes(client: TestClient, queue: JobQueue) -> None:
+    job_id: str = queue.submit_encoded("steps", "1", delay_seconds=60).job_id
+    assert queue.stop(5)
+    assert client.post(f"/queue/jobs/{job_id}/cancel").status_code == 503
+    assert client.put(f"/queue/jobs/{job_id}/priority", json={"priority": 1}).status_code == 503
+    assert client.get(f"/queue/jobs/{job_id}").json()["state"] == "queued"

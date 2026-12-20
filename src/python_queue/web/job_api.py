@@ -234,12 +234,14 @@ class JobApi:
         Raises
         ------
         HTTPException
-            404 if no job has the identifier.
+            404 if no job has the identifier, 503 once the queue stopped.
         """
         try:
             return JobView.of(self._queue.cancel(JobId(job_id)))
         except JobNotFoundError as error:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
+        except QueueStoppedError as error:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error)) from error
 
     def retry(self, job_id: str) -> JobView:
         """
@@ -290,7 +292,7 @@ class JobApi:
         Raises
         ------
         HTTPException
-            404 if no job has the identifier, 409 if it has finished.
+            404 if no job has the identifier, 409 if it has finished, 503 once the queue stopped.
         """
         try:
             return JobView.of(self._queue.set_priority(JobId(job_id), change.priority))
@@ -298,6 +300,8 @@ class JobApi:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
         except JobStateError as error:
             raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+        except QueueStoppedError as error:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error)) from error
 
     async def stream_events(self, websocket: WebSocket) -> None:
         """

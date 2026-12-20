@@ -66,7 +66,7 @@ class Scheduler:
                 except Exception:
                     wait_seconds = self._board.STORE_ERROR_RETRY_SECONDS
                     LOGGER.exception("Scheduling jobs failed; trying again in %s seconds.", wait_seconds)
-            self._board.outbox.flush()
+            self._board.flush()
 
     def _stop_overdue_jobs(self) -> None:
         now: float = time.monotonic()

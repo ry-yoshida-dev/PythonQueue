@@ -114,5 +114,10 @@ class JobHandle[ResultT]:
         -------
         Job
             Snapshot of the job after the request.
+
+        Raises
+        ------
+        QueueStoppedError
+            If the queue is stopped.
         """
         return self.queue.cancel(self.job_id)

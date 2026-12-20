@@ -125,6 +125,8 @@ class JobQueue:
         self._board: JobBoard = JobBoard(store, ResourcePool(resources), worker_count, progress_save_interval_seconds)
         self._workers: WorkerPool = WorkerPool(self._board, worker_count, thread_name)
         self._scheduler: Scheduler = Scheduler(self._board, self._workers, retention_seconds, thread_name)
+        # One entry per call of ``stop`` that waits.
+        self._stop_deadlines: list[float] = []
 
     @property
     def lifecycle(self) -> QueueLifecycle:
@@ -197,8 +199,9 @@ class JobQueue:
         QueueStoppedError
             If the queue was stopped.
         RuntimeError
-            If the queue already runs.
+            If the queue already runs, or the system cannot start a thread; the queue is stopped in the latter case.
         """
+        thread_error: Exception | None = None
         with self._board.condition:
             if not self._board.lifecycle.is_accepting:
                 raise QueueStoppedError("A stopped queue cannot start again.")
@@ -206,10 +209,19 @@ class JobQueue:
                 raise RuntimeError("The queue already runs.")
             self._recover_orphans()
             self._board.lifecycle = QueueLifecycle.RUNNING
-            self._scheduler.thread.start()
-            self._workers.start()
-            self._board.request_schedule()
-        self._board.outbox.flush()
+            try:
+                self._scheduler.thread.start()
+                self._workers.start()
+            except Exception as error:
+                # Ended before the lock is released, so that no job is given to a missing worker.
+                self._begin_stop(is_cancelling_running=False)
+                thread_error = error
+            else:
+                self._board.request_schedule()
+        if thread_error is not None:
+            _ = self.stop()
+            raise thread_error
+        self._board.flush()
 
     def stop(
         self, timeout_seconds: float = DEFAULT_STOP_TIMEOUT_SECONDS, *, is_cancelling_running: bool = False
@@ -217,8 +229,10 @@ class JobQueue:
         """
         Stop running jobs and wait for the threads; queued jobs stay in the store for a later queue.
 
-        Waiters on unfinished jobs get ``QueueStoppedError``. Calling ``stop`` again only waits again. A
-        listener or task may call it on a thread of the queue; that thread is not waited for, so the result is False.
+        Waiters on unfinished jobs get ``QueueStoppedError``. Calling ``stop`` again only waits again. While several
+        calls wait, running jobs may finish until the latest of their timeouts; a call that ends earlier returns False
+        and leaves the queue stopping. A listener or task may call it on a thread of the queue; that thread is not
+        waited for, so the result is False.
 
         Parameters
         ----------
@@ -240,26 +254,32 @@ class JobQueue:
         """
         self._require_timeout(timeout_seconds)
         with self._board.condition:
-            if self._board.lifecycle is QueueLifecycle.CREATED:
-                self._end()
-                return True
-            if self._board.lifecycle is QueueLifecycle.RUNNING:
-                self._board.lifecycle = QueueLifecycle.STOPPING
-                for running in self._board.running.values():
-                    self._request_end(running, is_cancelling_running)
-                self._workers.request_end()
-                self._board.condition.notify_all()
-        deadline: float = time.monotonic() + timeout_seconds
+            match self._board.lifecycle:
+                case QueueLifecycle.CREATED:
+                    self._end()
+                case QueueLifecycle.RUNNING:
+                    self._begin_stop(is_cancelling_running)
+                case QueueLifecycle.STOPPING | QueueLifecycle.STOPPED:
+                    pass
+            deadline: float = time.monotonic() + timeout_seconds
+            self._stop_deadlines.append(deadline)
         threads: tuple[Thread, ...] = (self._scheduler.thread, *self._workers.threads)
-        for thread in threads:
-            if thread.is_alive() and thread is not current_thread():
-                thread.join(min(max(deadline - time.monotonic(), 0.0), TIMEOUT_MAX))
-        is_ended: bool = not any(thread.is_alive() for thread in threads)
-        with self._board.condition:
-            # Jobs still running may no longer write to the store, which another queue may use by now.
-            self._board.running.clear()
-            self._end()
-        self._board.outbox.flush()
+        is_ended: bool = False
+        is_waited: bool = False
+        try:
+            for thread in threads:
+                if thread.is_alive() and thread is not current_thread():
+                    thread.join(min(max(deadline - time.monotonic(), 0.0), TIMEOUT_MAX))
+            is_ended = not any(thread.is_alive() for thread in threads)
+            is_waited = True
+        finally:
+            with self._board.condition:
+                self._stop_deadlines.remove(deadline)
+                if is_waited and (is_ended or all(other <= deadline for other in self._stop_deadlines)):
+                    # Jobs still running may no longer write to the store, which another queue may use by now.
+                    self._board.running.clear()
+                    self._end()
+        self._board.flush()
         return is_ended
 
     def wait_until_idle(self, timeout_seconds: float | None = None) -> bool:
@@ -294,7 +314,9 @@ class JobQueue:
                 lambda: not self._board.lifecycle.is_accepting or self._board.is_idle, timeout_seconds
             )
             self._board.require_accepting()
-            return is_settled
+        # Whoever waits for the last job is settled before this returns.
+        self._board.flush()
+        return is_settled
 
     def __enter__(self) -> Self:
         self.start()
@@ -369,7 +391,7 @@ class JobQueue:
             self._board.settlers[job.job_id] = promise
             if binding is not None:
                 self._board.submission_bindings[job.job_id] = replace(registered, run=binding.run)
-        self._board.outbox.flush()
+        self._board.flush()
         return JobHandle(job.job_id, promise.future, self)
 
     def submit_encoded(
@@ -426,7 +448,7 @@ class JobQueue:
             raise InvalidPayloadError(task_name, str(error)) from error
         with self._board.condition:
             job: Job = self._insert(task_name, payload, priority, label, is_preemptible, delay_seconds)
-        self._board.outbox.flush()
+        self._board.flush()
         return job
 
     def get(self, job_id: JobId) -> Job:
@@ -473,6 +495,9 @@ class JobQueue:
         """
         Cancel a job: at once if queued, at its next stop check if running; a finished job stays as it is.
 
+        A job the store shows as running but this queue does not run, e.g. one left by an ended process, is cancelled
+        at once.
+
         Parameters
         ----------
         job_id : JobId
@@ -487,18 +512,21 @@ class JobQueue:
         ------
         JobNotFoundError
             If no job has the identifier.
+        QueueStoppedError
+            If the queue is stopped.
         """
         with self._board.condition:
+            self._board.require_store()
             running: RunningJob | None = self._board.running.get(job_id)
             if running is not None:
                 self._board.request_cancel(running)
                 job: Job = running.job
             else:
                 job = self._board.current(job_id)
-                if job.state is JobState.QUEUED:
+                if not job.state.is_finished:
                     job = replace(job, state=JobState.CANCELLED, finished_at=datetime.now(UTC))
                     self._board.finish(job)
-        self._board.outbox.flush()
+        self._board.flush()
         return job
 
     def retry(self, job_id: JobId) -> Job:
@@ -543,7 +571,7 @@ class JobQueue:
                 )
             )
             job = self._board.current(job_id)
-        self._board.outbox.flush()
+        self._board.flush()
         return job
 
     def set_priority(self, job_id: JobId, priority: int) -> Job:
@@ -570,9 +598,12 @@ class JobQueue:
             If the job has finished.
         ValueError
             If ``priority`` is out of range.
+        QueueStoppedError
+            If the queue is stopped.
         """
         self._require_priority(priority)
         with self._board.condition:
+            self._board.require_store()
             job: Job = self._board.current(job_id)
             if job.state.is_finished:
                 raise JobStateError(job, "change the priority of")
@@ -583,7 +614,7 @@ class JobQueue:
                 running.job = job
             self._board.publish(JobEventKind.UPDATED, job)
             self._board.request_schedule()
-        self._board.outbox.flush()
+        self._board.flush()
         return job
 
     def read_result[PayloadT, ResultT, PartialT](
@@ -639,12 +670,15 @@ class JobQueue:
         ------
         ValueError
             If ``finished_before`` is naive.
+        QueueStoppedError
+            If the queue is stopped.
         """
         if finished_before.tzinfo is None:
             raise ValueError("finished_before must be timezone-aware.")
         with self._board.condition:
+            self._board.require_store()
             count: int = self._board.purge(finished_before)
-        self._board.outbox.flush()
+        self._board.flush()
         return count
 
     def subscribe(self, listener: Callable[[JobEvent], None], dispatcher: Dispatcher | None = None) -> Subscription:
@@ -704,6 +738,13 @@ class JobQueue:
         self._board.publish(JobEventKind.SUBMITTED, job)
         self._board.request_schedule()
         return job
+
+    def _begin_stop(self, is_cancelling_running: bool) -> None:
+        self._board.lifecycle = QueueLifecycle.STOPPING
+        for running in self._board.running.values():
+            self._request_end(running, is_cancelling_running)
+        self._workers.request_end()
+        self._board.condition.notify_all()
 
     def _request_end(self, running: RunningJob, is_cancelling: bool) -> None:
         if not is_cancelling:
