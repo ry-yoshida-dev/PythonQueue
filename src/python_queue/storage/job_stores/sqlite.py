@@ -290,9 +290,11 @@ class SqliteJobStore(JobStore):
         self._connection.close()
 
     def _mark_ready_jobs(self, now: datetime) -> None:
-        # The state is a literal, as SQLite uses a partial index only for conditions it can compare with the index.
+        # Left to choose, SQLite takes the availability index and scans the marked jobs too. The state is a literal, as
+        # SQLite uses a partial index only for conditions it can compare with the index.
         self._connection.execute(
-            "UPDATE jobs SET is_ready = 1 WHERE state = 'queued' AND is_ready = 0 AND available_at <= ?",
+            "UPDATE jobs INDEXED BY jobs_waiting SET is_ready = 1 "
+            + "WHERE state = 'queued' AND is_ready = 0 AND available_at <= ?",
             (self._to_microseconds(now),),
         )
 

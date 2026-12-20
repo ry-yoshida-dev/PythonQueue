@@ -213,6 +213,25 @@ def test_sqlite_store_upgrades_older_layouts(tmp_path: Path, version: int) -> No
             assert upgraded.find_next(["a"], NOW) == job
 
 
+def test_sqlite_store_finds_the_next_job_through_its_indexes(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection: sqlite3.Connection = sqlite3.connect(":memory:", autocommit=True)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_options: connection)
+    statements: list[str] = []
+    with SqliteJobStore(":memory:") as store:
+        job: Job = store.insert(draft("1"))
+        connection.set_trace_callback(statements.append)
+        assert store.find_next(["a"], NOW) == job
+        connection.set_trace_callback(None)
+        plans: list[list[str]] = [
+            [str(row["detail"]) for row in connection.execute(f"EXPLAIN QUERY PLAN {statement}")]
+            for statement in statements
+        ]
+    assert plans == [
+        ["SEARCH jobs USING INDEX jobs_waiting (available_at<?)"],
+        ["SEARCH jobs USING INDEX jobs_run_order (state=? AND is_ready=? AND task_name=?)"],
+    ]
+
+
 def test_sqlite_store_deletes_all_jobs_or_none(tmp_path: Path) -> None:
     path: Path = tmp_path / "jobs.db"
     with SqliteJobStore(path) as store:
