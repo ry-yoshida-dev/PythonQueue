@@ -70,6 +70,32 @@ def test_find_next_skips_other_tasks_and_unavailable_jobs(store: JobStore) -> No
     assert store.next_available_at(["b"], NOW) is None
 
 
+def test_find_next_follows_the_time_of_delayed_jobs(store: JobStore) -> None:
+    _ = store.insert(draft("now"))
+    delayed: Job = store.insert(draft("delayed", priority=5, delay_seconds=60))
+
+    def next_id(seconds: float) -> str | None:
+        found: Job | None = store.find_next(["a"], NOW + timedelta(seconds=seconds))
+        return None if found is None else found.job_id
+
+    assert next_id(59) == "now"
+    assert next_id(60) == "delayed"
+    # The clock is set back.
+    assert next_id(0) == "now"
+    assert store.next_available_at(["a"], NOW) == NOW + timedelta(seconds=60)
+    # A job that was ready waits again, as for a retry.
+    store.update(replace(delayed, available_at=NOW + timedelta(seconds=120)))
+    assert next_id(60) == "now"
+    assert next_id(120) == "delayed"
+    store.update(replace(delayed, priority=-1))
+    assert next_id(120) == "now"
+    store.delete([JobId("now")])
+    assert next_id(59) is None
+    assert next_id(60) == "delayed"
+    store.delete([JobId("delayed")])
+    assert next_id(120) is None
+
+
 def test_next_available_at_follows_updates_and_deletions(store: JobStore) -> None:
     for job_id, task_name, delay_seconds in [("1", "a", 30), ("2", "b", 10), ("3", "a", 20)]:
         _ = store.insert(draft(job_id, task_name=task_name, delay_seconds=delay_seconds))
@@ -169,17 +195,22 @@ def test_sqlite_store_locks_its_file_until_closed(tmp_path: Path, monkeypatch: p
         assert store.list_jobs(JobQuery()) == []
 
 
-def test_sqlite_store_upgrades_the_first_layout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [1, 2])
+def test_sqlite_store_upgrades_older_layouts(tmp_path: Path, version: int) -> None:
     path: Path = tmp_path / "jobs.db"
     with SqliteJobStore(path) as store:
         job: Job = store.insert(draft("1"))
     with closing(sqlite3.connect(path)) as connection:
-        for column in ("is_cancel_requested", "orphan_count"):
+        for index in ("jobs_waiting", "jobs_run_order"):
+            _ = connection.execute(f"DROP INDEX {index}")
+        _ = connection.execute("CREATE INDEX jobs_run_order ON jobs (state, task_name, priority DESC, sequence)")
+        for column in ("is_ready", *(("is_cancel_requested", "orphan_count") if version == 1 else ())):
             _ = connection.execute(f"ALTER TABLE jobs DROP COLUMN {column}")
-        _ = connection.execute("PRAGMA user_version = 1")
+        _ = connection.execute(f"PRAGMA user_version = {version}")
     for _ in range(2):
         with SqliteJobStore(path) as upgraded:
             assert upgraded.get(JobId("1")) == job
+            assert upgraded.find_next(["a"], NOW) == job
 
 
 def test_sqlite_store_deletes_all_jobs_or_none(tmp_path: Path) -> None:

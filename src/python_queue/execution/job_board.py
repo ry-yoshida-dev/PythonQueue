@@ -83,8 +83,11 @@ class JobBoard:
         bool
             True if nothing is left to run.
         """
-        latest: datetime = datetime.max.replace(tzinfo=UTC)
-        return not self.running and self.store.find_next(list(self.bindings), latest) is None
+        if self.running:
+            return False
+        now: datetime = datetime.now(UTC)
+        task_names: list[str] = list(self.bindings)
+        return self.store.find_next(task_names, now) is None and self.store.next_available_at(task_names, now) is None
 
     def require_accepting(self) -> None:
         """

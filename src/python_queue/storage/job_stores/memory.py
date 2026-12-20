@@ -15,13 +15,16 @@ class MemoryJobStore(JobStore):
     """
     Keeps jobs in memory; they are lost when the process ends.
 
-    Queued jobs are indexed per task in run order and by availability, so scheduling does not scan every job.
+    Queued jobs are indexed by availability, and per task in run order once ``find_next`` saw them available, so
+    scheduling scans neither every job nor the delayed ones.
     """
 
     def __init__(self) -> None:
         """Start empty."""
         self._jobs: dict[JobId, Job] = {}
-        self._queued_by_task: dict[str, list[_RunKey]] = {}
+        self._ready_by_task: dict[str, list[_RunKey]] = {}
+        # Queued jobs of every task that are not in ``_ready_by_task`` yet.
+        self._waiting: list[_AvailabilityKey] = []
         self._availability_by_task: dict[str, list[_AvailabilityKey]] = {}
         self._last_sequence: int = 0
 
@@ -120,11 +123,13 @@ class MemoryJobStore(JobStore):
         Job | None
             The job, or ``None`` if none is ready.
         """
+        self._index_ready_jobs(now)
         best_key: _RunKey | None = None
         for task_name in task_names:
-            for key in self._queued_by_task.get(task_name, ()):
+            for key in self._ready_by_task.get(task_name, ()):
                 if best_key is not None and key >= best_key:
                     break
+                # A job stays indexed as ready when the clock is set back, so its time is checked again.
                 if key[2] not in skipped_job_ids and self._jobs[key[2]].available_at <= now:
                     best_key = key
                     break
@@ -192,19 +197,33 @@ class MemoryJobStore(JobStore):
 
     def _index(self, job: Job) -> None:
         if job.state is JobState.QUEUED:
-            bisect.insort(self._queued_by_task.setdefault(job.task_name, []), self._run_key(job))
-            bisect.insort(self._availability_by_task.setdefault(job.task_name, []), (job.available_at, job.job_id))
+            key: _AvailabilityKey = (job.available_at, job.job_id)
+            bisect.insort(self._waiting, key)
+            bisect.insort(self._availability_by_task.setdefault(job.task_name, []), key)
 
     def _unindex(self, job: Job) -> None:
         if job.state is not JobState.QUEUED:
             return
-        keys: list[_RunKey] = self._queued_by_task[job.task_name]
-        del keys[bisect.bisect_left(keys, self._run_key(job))]
+        key: _AvailabilityKey = (job.available_at, job.job_id)
         times: list[_AvailabilityKey] = self._availability_by_task[job.task_name]
-        del times[bisect.bisect_left(times, (job.available_at, job.job_id))]
-        if not keys:
-            del self._queued_by_task[job.task_name]
+        del times[bisect.bisect_left(times, key)]
+        if not times:
             del self._availability_by_task[job.task_name]
+        position: int = bisect.bisect_left(self._waiting, key)
+        if position < len(self._waiting) and self._waiting[position] == key:
+            del self._waiting[position]
+            return
+        ready: list[_RunKey] = self._ready_by_task[job.task_name]
+        del ready[bisect.bisect_left(ready, self._run_key(job))]
+        if not ready:
+            del self._ready_by_task[job.task_name]
+
+    def _index_ready_jobs(self, now: datetime) -> None:
+        count: int = bisect.bisect_right(self._waiting, now, key=lambda key: key[0])
+        for _, job_id in self._waiting[:count]:
+            job: Job = self._jobs[job_id]
+            bisect.insort(self._ready_by_task.setdefault(job.task_name, []), self._run_key(job))
+        del self._waiting[:count]
 
     @staticmethod
     def _run_key(job: Job) -> _RunKey:

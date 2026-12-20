@@ -27,9 +27,12 @@ class SqliteJobStore(JobStore):
     Its layout is versioned with ``PRAGMA user_version``; an older database is upgraded when
     opened, and one written by a newer layout is refused. One queue at a time may use a file, so the store locks it
     until closed: no other connection, not even a reading one, can use it meanwhile.
+
+    Queued jobs are marked ready once their time has come, and indexed by that mark, so finding the next job does not
+    scan the delayed ones.
     """
 
-    SCHEMA_VERSION: ClassVar[int] = 2
+    SCHEMA_VERSION: ClassVar[int] = 3
 
     def __init__(self, path: str | PathLike[str]) -> None:
         """
@@ -82,8 +85,8 @@ class SqliteJobStore(JobStore):
             raise ValueError(f"A job with the identifier {draft.job_id!r} exists.")
         cursor: sqlite3.Cursor = self._connection.execute(
             "INSERT INTO jobs (job_id, task_name, payload, label, state, priority, is_preemptible, failure_count, "
-            + "created_at, available_at, progress_completed, progress_message) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, '')",
+            + "created_at, available_at, is_ready, progress_completed, progress_message) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, '')",
             (
                 draft.job_id,
                 draft.task_name,
@@ -94,6 +97,7 @@ class SqliteJobStore(JobStore):
                 draft.is_preemptible,
                 self._to_microseconds(draft.created_at),
                 self._to_microseconds(draft.available_at),
+                draft.available_at <= draft.created_at,
             ),
         )
         sequence: int | None = cursor.lastrowid
@@ -182,10 +186,12 @@ class SqliteJobStore(JobStore):
         """
         if not task_names:
             return None
-        # Left to choose, SQLite takes the availability index and sorts every ready job.
+        self._mark_ready_jobs(now)
+        # Left to choose, SQLite takes the availability index and sorts every ready job. The time is checked again, as
+        # a job stays marked when the clock is set back.
         row: sqlite3.Row | None = self._connection.execute(
             f"SELECT {_COLUMNS} FROM jobs INDEXED BY jobs_run_order "
-            + f"WHERE state = ? AND task_name IN ({self._placeholders(len(task_names))}) "
+            + f"WHERE state = ? AND is_ready = 1 AND task_name IN ({self._placeholders(len(task_names))}) "
             + f"AND available_at <= ? AND job_id NOT IN ({self._placeholders(len(skipped_job_ids))}) "
             + "ORDER BY priority DESC, sequence ASC LIMIT 1",
             (JobState.QUEUED.value, *task_names, self._to_microseconds(now), *skipped_job_ids),
@@ -233,11 +239,14 @@ class SqliteJobStore(JobStore):
         """
         failure: JobFailure | None = job.failure
         cursor: sqlite3.Cursor = self._connection.execute(
-            "UPDATE jobs SET task_name = ?, payload = ?, label = ?, state = ?, priority = ?, is_preemptible = ?, "
+            # A job with a new time waits until ``find_next`` marks it; the right-hand side reads the stored time.
+            "UPDATE jobs SET is_ready = (is_ready AND available_at = ?), "
+            + "task_name = ?, payload = ?, label = ?, state = ?, priority = ?, is_preemptible = ?, "
             + "failure_count = ?, created_at = ?, available_at = ?, started_at = ?, finished_at = ?, "
             + "progress_completed = ?, progress_total = ?, progress_message = ?, result = ?, failure_type = ?, "
             + "failure_message = ?, failure_traceback = ?, is_cancel_requested = ?, orphan_count = ? WHERE job_id = ?",
             (
+                self._to_microseconds(job.available_at),
                 job.task_name,
                 job.payload,
                 job.label,
@@ -280,6 +289,13 @@ class SqliteJobStore(JobStore):
         """Close the database connection."""
         self._connection.close()
 
+    def _mark_ready_jobs(self, now: datetime) -> None:
+        # The state is a literal, as SQLite uses a partial index only for conditions it can compare with the index.
+        self._connection.execute(
+            "UPDATE jobs SET is_ready = 1 WHERE state = 'queued' AND is_ready = 0 AND available_at <= ?",
+            (self._to_microseconds(now),),
+        )
+
     @contextmanager
     def _transaction(self, mode: Literal["IMMEDIATE", "EXCLUSIVE"]) -> Generator[None]:
         self._connection.execute(f"BEGIN {mode}")
@@ -300,8 +316,17 @@ class SqliteJobStore(JobStore):
             return
         if version == 0:
             self._create_first_layout()
-        self._connection.execute("ALTER TABLE jobs ADD COLUMN is_cancel_requested INTEGER NOT NULL DEFAULT 0")
-        self._connection.execute("ALTER TABLE jobs ADD COLUMN orphan_count INTEGER NOT NULL DEFAULT 0")
+        if version < 2:
+            self._connection.execute("ALTER TABLE jobs ADD COLUMN is_cancel_requested INTEGER NOT NULL DEFAULT 0")
+            self._connection.execute("ALTER TABLE jobs ADD COLUMN orphan_count INTEGER NOT NULL DEFAULT 0")
+        self._connection.execute("ALTER TABLE jobs ADD COLUMN is_ready INTEGER NOT NULL DEFAULT 0")
+        self._connection.execute("DROP INDEX jobs_run_order")
+        self._connection.execute(
+            "CREATE INDEX jobs_run_order ON jobs (state, is_ready, task_name, priority DESC, sequence)"
+        )
+        self._connection.execute(
+            "CREATE INDEX jobs_waiting ON jobs (available_at) WHERE state = 'queued' AND is_ready = 0"
+        )
         self._connection.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
 
     def _create_first_layout(self) -> None:
