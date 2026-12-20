@@ -16,5 +16,5 @@ class SubmissionRequest(BaseModel):
     @field_validator("task_name", "label", mode="before")
     @classmethod
     def _escape(cls, value: object) -> object:
-        # Pydantic would refuse lone surrogates, but FastAPI then fails to write them into its own error response.
+        # Pydantic would refuse lone surrogates, but labels made of undecodable file names are welcome.
         return to_storable(value) if isinstance(value, str) else value

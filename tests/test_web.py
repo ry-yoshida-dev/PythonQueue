@@ -4,7 +4,7 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.security import HTTPBearer
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from python_queue import (
     JobContext,
@@ -163,6 +163,47 @@ def test_dependencies_of_the_application_guard_the_event_websocket(queue: JobQue
             pass
         with pytest.raises(WebSocketDisconnect), client.websocket_connect("/events"):
             pass
+
+
+def test_changes_while_the_event_websocket_is_accepted_are_sent(
+    client: TestClient, queue: JobQueue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_ids: list[str] = []
+
+    async def accept_then_submit(websocket: WebSocket) -> None:
+        await accept(websocket)
+        job_ids.append(queue.submit_encoded("steps", "1", delay_seconds=60).job_id)
+
+    accept = WebSocket.accept
+    monkeypatch.setattr(WebSocket, "accept", accept_then_submit)
+    with client.websocket_connect("/queue/events") as websocket:
+        # Sent in any case, so that a missed change fails the test instead of blocking it.
+        _ = queue.submit_encoded("steps", "1", delay_seconds=60)
+        event: JobEventView = JobEventView.model_validate_json(websocket.receive_text())
+    assert [event.job.job_id] == job_ids
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", '"\\ud800"', '{"\\ud800": NaN}'])
+@pytest.mark.parametrize("field", ["priority", "delay_seconds", "is_preemptible"])
+def test_invalid_fields_that_json_cannot_express_are_refused(client: TestClient, field: str, value: str) -> None:
+    headers: dict[str, str] = {"content-type": "application/json"}
+    body: str = f'{{"task_name": "steps", "payload": 1, "{field}": {value}}}'
+    response = client.post("/queue/jobs", content=body, headers=headers)
+    assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
+    assert "input" not in response.json()["detail"][0]
+    if field == "priority":
+        response = client.put("/queue/jobs/any/priority", content=f'{{"priority": {value}}}', headers=headers)
+        assert response.status_code == 422
+
+
+def test_undecodable_keys_of_a_refused_payload_are_escaped(client: TestClient) -> None:
+    response = client.post(
+        "/queue/jobs",
+        content='{"task_name": "steps", "payload": {"\\ud800": "\\ud801"}}',
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 422
 
 
 def test_a_stopped_queue_refuses_changes(client: TestClient, queue: JobQueue) -> None:

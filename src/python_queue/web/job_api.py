@@ -12,6 +12,7 @@ from ..exceptions import JobNotFoundError, JobStateError, QueueStoppedError, Unk
 from ..execution import JobQueue
 from ..jobs import MAX_STORED_INTEGER, Job, JobId, JobOrder, JobQuery, JobState
 from .event_stream import JobEventStream
+from .input_hiding_route import InputHidingRoute
 from .requests import PriorityChange, SubmissionRequest
 from .views import JobEventView, JobView, TaskView
 
@@ -53,7 +54,7 @@ class JobApi:
         """
         self._queue: JobQueue = queue
         self._submittable_task_names: frozenset[str] = frozenset(submittable_task_names)
-        self._router: APIRouter = APIRouter()
+        self._router: APIRouter = APIRouter(route_class=InputHidingRoute)
         self._router.add_api_route("/tasks", self.list_tasks, methods=["GET"])
         self._router.add_api_route("/jobs", self.list_jobs, methods=["GET"])
         self._router.add_api_route("/jobs", self.submit, methods=["POST"], status_code=status.HTTP_201_CREATED)
@@ -312,19 +313,22 @@ class JobApi:
         websocket : WebSocket
             Connection to the client.
         """
-        await websocket.accept()
         stream: JobEventStream = JobEventStream()
+        # Before accepting, as the client relies on receiving every change from then on.
         subscription: Subscription = self._queue.subscribe(
             stream.push, AsyncioLoopDispatcher(asyncio.get_running_loop())
         )
-        sender: asyncio.Task[None] = asyncio.create_task(self._send_events(websocket, stream))
-        receiver: asyncio.Task[None] = asyncio.create_task(self._wait_for_disconnect(websocket))
         try:
-            done, _ = await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+            await websocket.accept()
+            sender: asyncio.Task[None] = asyncio.create_task(self._send_events(websocket, stream))
+            receiver: asyncio.Task[None] = asyncio.create_task(self._wait_for_disconnect(websocket))
+            try:
+                done, _ = await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                sender.cancel()
+                receiver.cancel()
         finally:
             subscription.close()
-            sender.cancel()
-            receiver.cancel()
         for task in done:
             if not task.cancelled() and (error := task.exception()) is not None:
                 LOGGER.debug("The event WebSocket closed with an error.", exc_info=error)
