@@ -100,7 +100,9 @@ class MemoryJobStore(JobStore):
         end: int | None = None if query.limit is None else query.offset + query.limit
         return matching[query.offset : end]
 
-    def find_next(self, task_names: Collection[str], now: datetime) -> Job | None:
+    def find_next(
+        self, task_names: Collection[str], now: datetime, skipped_job_ids: Collection[JobId] = ()
+    ) -> Job | None:
         """
         Find the queued job to start next among some tasks: highest priority, then lowest sequence.
 
@@ -110,6 +112,8 @@ class MemoryJobStore(JobStore):
             Tasks whose jobs may start.
         now : datetime
             Current time; jobs available later are skipped.
+        skipped_job_ids : Collection[JobId], optional
+            Jobs to pass over.
 
         Returns
         -------
@@ -121,7 +125,7 @@ class MemoryJobStore(JobStore):
             for key in self._queued_by_task.get(task_name, ()):
                 if best_key is not None and key >= best_key:
                     break
-                if self._jobs[key[2]].available_at <= now:
+                if key[2] not in skipped_job_ids and self._jobs[key[2]].available_at <= now:
                     best_key = key
                     break
         return None if best_key is None else self._jobs[best_key[2]]

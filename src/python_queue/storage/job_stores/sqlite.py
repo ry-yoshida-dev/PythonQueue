@@ -160,7 +160,9 @@ class SqliteJobStore(JobStore):
         ).fetchall()
         return [self._job_from_row(row) for row in rows]
 
-    def find_next(self, task_names: Collection[str], now: datetime) -> Job | None:
+    def find_next(
+        self, task_names: Collection[str], now: datetime, skipped_job_ids: Collection[JobId] = ()
+    ) -> Job | None:
         """
         Find the queued job to start next among some tasks: highest priority, then lowest sequence.
 
@@ -170,6 +172,8 @@ class SqliteJobStore(JobStore):
             Tasks whose jobs may start.
         now : datetime
             Current time; jobs available later are skipped.
+        skipped_job_ids : Collection[JobId], optional
+            Jobs to pass over.
 
         Returns
         -------
@@ -182,8 +186,9 @@ class SqliteJobStore(JobStore):
         row: sqlite3.Row | None = self._connection.execute(
             f"SELECT {_COLUMNS} FROM jobs INDEXED BY jobs_run_order "
             + f"WHERE state = ? AND task_name IN ({self._placeholders(len(task_names))}) "
-            + "AND available_at <= ? ORDER BY priority DESC, sequence ASC LIMIT 1",
-            (JobState.QUEUED.value, *task_names, self._to_microseconds(now)),
+            + f"AND available_at <= ? AND job_id NOT IN ({self._placeholders(len(skipped_job_ids))}) "
+            + "ORDER BY priority DESC, sequence ASC LIMIT 1",
+            (JobState.QUEUED.value, *task_names, self._to_microseconds(now), *skipped_job_ids),
         ).fetchone()
         return None if row is None else self._job_from_row(row)
 

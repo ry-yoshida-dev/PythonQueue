@@ -195,3 +195,13 @@ def test_sqlite_store_deletes_all_jobs_or_none(tmp_path: Path) -> None:
         with pytest.raises(sqlite3.IntegrityError, match="kept"):
             store.delete([JobId("1"), JobId("2")])
         assert len(store.list_jobs(JobQuery())) == 2
+
+
+def test_find_next_passes_over_skipped_jobs(store: JobStore) -> None:
+    for job_id, priority in [("first", 5), ("second", 5), ("third", 0)]:
+        _ = store.insert(draft(job_id, priority=priority))
+    found: Job | None = store.find_next(["a"], NOW, [JobId("first")])
+    assert found is not None and found.job_id == "second"
+    found = store.find_next(["a"], NOW, {JobId("first"), JobId("second")})
+    assert found is not None and found.job_id == "third"
+    assert store.find_next(["a"], NOW, [JobId("first"), JobId("second"), JobId("third")]) is None

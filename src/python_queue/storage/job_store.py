@@ -69,7 +69,9 @@ class JobStore(ABC):
         """
 
     @abstractmethod
-    def find_next(self, task_names: Collection[str], now: datetime) -> Job | None:
+    def find_next(
+        self, task_names: Collection[str], now: datetime, skipped_job_ids: Collection[JobId] = ()
+    ) -> Job | None:
         """
         Find the queued job to start next among some tasks: highest priority, then lowest sequence.
 
@@ -79,6 +81,8 @@ class JobStore(ABC):
             Tasks whose jobs may start.
         now : datetime
             Current time; jobs available later are skipped.
+        skipped_job_ids : Collection[JobId], optional
+            Jobs to pass over.
 
         Returns
         -------

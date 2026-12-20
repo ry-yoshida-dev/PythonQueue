@@ -83,7 +83,7 @@ class CapacityPlan:
         self._idle_worker_count -= 1
         self._take(required)
 
-    def reserve(self, priority: int, required: Mapping[str, int]) -> None:
+    def reserve(self, priority: int, required: Mapping[str, int]) -> bool:
         """
         Reserve capacity for a job that cannot start now, interrupting jobs of lower priority if that is needed.
 
@@ -96,6 +96,12 @@ class CapacityPlan:
             Priority of the job.
         required : Mapping[str, int]
             Units of each resource the job holds.
+
+        Returns
+        -------
+        bool
+            Whether stopping jobs will make room for the job. If not, no job of the same needs and the same or a lower
+            priority finds room in this pass either.
         """
         candidates: list[RunningJob] = [job for job in self._interruptible if job.job.priority < priority]
         chosen: list[RunningJob] = []
@@ -105,7 +111,7 @@ class CapacityPlan:
             chosen.append(candidate)
         if not self._is_spare(required, chosen):
             self._take_units(required)
-            return
+            return False
         # Keep every job that turns out not to be needed, the most important ones first.
         for job in reversed(chosen.copy()):
             others: list[RunningJob] = [other for other in chosen if other is not job]
@@ -117,6 +123,7 @@ class CapacityPlan:
             self._spare_worker_count += 1
             self._add_units(job)
         self._take(required)
+        return True
 
     def _is_spare(self, required: Mapping[str, int], interrupted: Collection[RunningJob]) -> bool:
         return self._spare_worker_count + len(interrupted) > 0 and all(

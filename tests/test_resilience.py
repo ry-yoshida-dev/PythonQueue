@@ -399,3 +399,30 @@ def test_a_job_orphaned_too_often_fails(store: JobStore) -> None:
         with JobQueue(store, max_orphan_requeues=2) as successor:
             states.append(successor.get(handle.job_id).state)
     assert states == [JobState.QUEUED, JobState.QUEUED, JobState.FAILED]
+
+
+def test_urgent_jobs_of_one_task_interrupt_together(store: JobStore) -> None:
+    stopping: threading.Semaphore = threading.Semaphore(0)
+    proceed: threading.Event = threading.Event()
+
+    def end_slowly(payload: int, context: JobContext[int, None]) -> int:
+        while not context.is_stop_requested:
+            time.sleep(0.002)
+        stopping.release()
+        _ = proceed.wait(5)
+        return payload
+
+    background: CallTask = CallTask("background", end_slowly)
+    urgent: StepTask = StepTask("urgent")
+    with JobQueue(store, worker_count=4) as queue:
+        queue.register(background)
+        queue.register(urgent)
+        low: list[JobHandle[int]] = [queue.submit(background, 0, is_preemptible=True) for _ in range(4)]
+        wait_until(lambda: all(handle.job.state is JobState.RUNNING for handle in low))
+        high: list[JobHandle[int]] = [queue.submit(urgent, payload, priority=5) for payload in range(3)]
+        # None of the interrupted jobs has returned yet.
+        assert all(stopping.acquire(timeout=2) for _ in high)
+        # One job is left alone, as three make enough room.
+        assert not stopping.acquire(timeout=0.05)
+        proceed.set()
+        assert [handle.result(5) for handle in high] == [0, 1, 2]

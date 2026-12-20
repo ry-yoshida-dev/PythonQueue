@@ -7,7 +7,7 @@ from threading import Thread
 from typing import ClassVar
 
 from ..events import JobEventKind
-from ..jobs import Job, JobState
+from ..jobs import Job, JobId, JobState
 from ..tasks import TaskBinding
 from .capacity_plan import CapacityPlan
 from .job_board import JobBoard
@@ -81,18 +81,23 @@ class Scheduler:
             self._board.resources, self._board.idle_worker_count, self._board.running.values()
         )
         task_names: set[str] = set(self._board.bindings)
+        waiting_task_names: set[str] = set()
+        waiting_job_ids: set[JobId] = set()
         while task_names and not plan.is_exhausted:
-            job: Job | None = self._board.store.find_next(task_names, now)
+            job: Job | None = self._board.store.find_next(task_names, now, waiting_job_ids)
             if job is None:
                 break
             required: Mapping[str, int] = self._board.bindings[job.task_name].resources
-            if plan.is_startable(required):
+            # Later jobs of a task need the same resources, so none starts before an earlier one that waits.
+            if job.task_name not in waiting_task_names and plan.is_startable(required):
                 self._start(job, now)
                 plan.record_start(required)
+            elif plan.reserve(job.priority, required):
+                # The next job of the task may make room for itself in the same pass.
+                waiting_task_names.add(job.task_name)
+                waiting_job_ids.add(job.job_id)
             else:
-                # Later jobs of the task need the same resources, so they cannot start before this one either.
                 task_names.remove(job.task_name)
-                plan.reserve(job.priority, required)
 
     def _start(self, job: Job, now: datetime) -> None:
         binding: TaskBinding = self._board.submission_bindings.get(job.job_id) or self._board.bindings[job.task_name]
