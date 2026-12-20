@@ -215,7 +215,11 @@ def test_sqlite_store_upgrades_older_layouts(tmp_path: Path, version: int) -> No
 
 def test_sqlite_store_finds_the_next_job_through_its_indexes(monkeypatch: pytest.MonkeyPatch) -> None:
     connection: sqlite3.Connection = sqlite3.connect(":memory:", autocommit=True)
-    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_options: connection)
+
+    def connect(*_args: object, **_options: object) -> sqlite3.Connection:
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
     statements: list[str] = []
     with SqliteJobStore(":memory:") as store:
         job: Job = store.insert(draft("1"))
