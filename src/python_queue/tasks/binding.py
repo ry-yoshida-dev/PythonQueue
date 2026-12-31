@@ -41,7 +41,7 @@ class TaskBinding:
     validate_payload: Callable[[str], None]
 
     @classmethod
-    def of[PayloadT, ResultT, PartialT](
+    def from_task[PayloadT, ResultT, PartialT](
         cls,
         task: Task[PayloadT, ResultT, PartialT],
         partial_listener: Callable[[PartialT], None] | None = None,

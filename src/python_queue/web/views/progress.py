@@ -11,7 +11,7 @@ class ProgressView(BaseModel):
     message: str
 
     @classmethod
-    def of(cls, progress: JobProgress) -> "ProgressView":
+    def from_progress(cls, progress: JobProgress) -> "ProgressView":
         """
         Describe progress.
 

@@ -181,7 +181,7 @@ class JobQueue:
         QueueStoppedError
             If the queue is stopping or stopped.
         """
-        binding: TaskBinding = TaskBinding.of(task)
+        binding: TaskBinding = TaskBinding.from_task(task)
         with self._board.condition:
             self._board.require_accepting()
             if binding.name in self._board.bindings:
@@ -380,7 +380,7 @@ class JobQueue:
         binding: TaskBinding | None = (
             None
             if partial_listener is None
-            else TaskBinding.of(task, partial_listener, partial_dispatcher or self._dispatcher)
+            else TaskBinding.from_task(task, partial_listener, partial_dispatcher or self._dispatcher)
         )
         promise: ResultPromise[ResultT] = ResultPromise(task.result_serializer)
         with self._board.condition:

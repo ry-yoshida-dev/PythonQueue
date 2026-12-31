@@ -10,7 +10,7 @@ class FailureView(BaseModel):
     message: str
 
     @classmethod
-    def of(cls, failure: JobFailure) -> "FailureView":
+    def from_failure(cls, failure: JobFailure) -> "FailureView":
         """
         Describe an error.
 

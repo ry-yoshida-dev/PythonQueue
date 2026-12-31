@@ -133,7 +133,7 @@ class JobApi:
             limit=limit,
             offset=offset,
         )
-        return [JobView.of(job) for job in self._queue.list_jobs(query)]
+        return [JobView.from_job(job) for job in self._queue.list_jobs(query)]
 
     def submit(self, request: SubmissionRequest) -> JobView:
         """
@@ -171,7 +171,7 @@ class JobApi:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
         except QueueStoppedError as error:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error)) from error
-        return JobView.of(job)
+        return JobView.from_job(job)
 
     def get_job(self, job_id: str) -> JobView:
         """
@@ -192,7 +192,7 @@ class JobApi:
         HTTPException
             404 if no job has the identifier.
         """
-        return JobView.of(self._find(job_id))
+        return JobView.from_job(self._find(job_id))
 
     def get_result(self, job_id: str) -> Response:
         """
@@ -238,7 +238,7 @@ class JobApi:
             404 if no job has the identifier, 503 once the queue stopped.
         """
         try:
-            return JobView.of(self._queue.cancel(JobId(job_id)))
+            return JobView.from_job(self._queue.cancel(JobId(job_id)))
         except JobNotFoundError as error:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
         except QueueStoppedError as error:
@@ -266,7 +266,7 @@ class JobApi:
         """
         self._require_submittable(self._find(job_id).task_name)
         try:
-            return JobView.of(self._queue.retry(JobId(job_id)))
+            return JobView.from_job(self._queue.retry(JobId(job_id)))
         except JobNotFoundError as error:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
         except JobStateError as error:
@@ -296,7 +296,7 @@ class JobApi:
             404 if no job has the identifier, 409 if it has finished, 503 once the queue stopped.
         """
         try:
-            return JobView.of(self._queue.set_priority(JobId(job_id), change.priority))
+            return JobView.from_job(self._queue.set_priority(JobId(job_id), change.priority))
         except JobNotFoundError as error:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
         except JobStateError as error:
@@ -347,7 +347,7 @@ class JobApi:
     async def _send_events(websocket: WebSocket, stream: JobEventStream) -> None:
         while True:
             for event in await stream.next_batch():
-                await websocket.send_text(JobEventView.of(event).model_dump_json())
+                await websocket.send_text(JobEventView.from_event(event).model_dump_json())
 
     @staticmethod
     async def _wait_for_disconnect(websocket: WebSocket) -> None:

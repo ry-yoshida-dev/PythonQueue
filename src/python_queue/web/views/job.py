@@ -27,7 +27,7 @@ class JobView(BaseModel):
     failure: FailureView | None
 
     @classmethod
-    def of(cls, job: Job) -> "JobView":
+    def from_job(cls, job: Job) -> "JobView":
         """
         Describe a job.
 
@@ -55,6 +55,6 @@ class JobView(BaseModel):
             available_at=job.available_at,
             started_at=job.started_at,
             finished_at=job.finished_at,
-            progress=ProgressView.of(job.progress),
-            failure=None if job.failure is None else FailureView.of(job.failure),
+            progress=ProgressView.from_progress(job.progress),
+            failure=None if job.failure is None else FailureView.from_failure(job.failure),
         )

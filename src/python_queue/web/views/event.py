@@ -11,7 +11,7 @@ class JobEventView(BaseModel):
     job: JobView
 
     @classmethod
-    def of(cls, event: JobEvent) -> "JobEventView":
+    def from_event(cls, event: JobEvent) -> "JobEventView":
         """
         Describe an event.
 
@@ -25,4 +25,4 @@ class JobEventView(BaseModel):
         JobEventView
             View of ``event``.
         """
-        return cls(kind=event.kind, job=JobView.of(event.job))
+        return cls(kind=event.kind, job=JobView.from_job(event.job))
