@@ -1,3 +1,4 @@
+import asyncio
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -488,3 +489,122 @@ def test_finished_jobs_are_deleted_after_their_retention(store: JobStore, monkey
         wait_until(lambda: [job.job_id for job in queue.list_jobs()] == [waiting.job_id])
     with pytest.raises(ValueError, match="retention_seconds"):
         _ = JobQueue(store, retention_seconds=-1)
+
+
+def test_a_result_can_be_awaited(store: JobStore) -> None:
+    task: StepTask = StepTask()
+    failing: FlakyTask = FlakyTask(RetryPolicy())
+    with JobQueue(store) as queue:
+        queue.register(task)
+        queue.register(failing)
+        assert asyncio.run(queue.submit(task, 2).result_async()) == 2
+        with pytest.raises(JobFailedError, match="attempt 1"):
+            _ = asyncio.run(queue.submit(failing, 2).result_async())
+
+
+def test_cancelling_the_wait_for_a_result_keeps_the_job(store: JobStore) -> None:
+    task: StepTask = StepTask(is_proceeding=False)
+
+    async def give_up(handle: JobHandle[int]) -> None:
+        async with asyncio.timeout(0.01):
+            _ = await handle.result_async()
+
+    with JobQueue(store) as queue:
+        queue.register(task)
+        handle: JobHandle[int] = queue.submit(task, 1)
+        with pytest.raises(TimeoutError):
+            asyncio.run(give_up(handle))
+        task.allow(None)
+        assert handle.result(5) == 1
+
+
+def test_an_error_of_a_run_over_its_time_limit_counts_as_the_time_limit(store: JobStore) -> None:
+    def run(payload: int, context: JobContext[int, None]) -> int:
+        wait_until(lambda: context.is_stop_requested)
+        raise OSError("connection lost")
+
+    task: CallTask = CallTask("slow", run, time_limit_seconds=0.02)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        handle: JobHandle[int] = queue.submit(task, 1)
+        with pytest.raises(JobFailedError, match="time limit"):
+            _ = handle.result(5)
+    assert handle.job.failure is not None
+    assert handle.job.failure.error_type.endswith("TimeoutError")
+
+
+def test_an_error_after_a_cancellation_is_kept(store: JobStore) -> None:
+    def run(payload: int, context: JobContext[int, None]) -> int:
+        wait_until(lambda: context.is_stop_requested)
+        raise OSError("connection lost")
+
+    task: CallTask = CallTask("stubborn", run)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        handle: JobHandle[int] = queue.submit(task, 1)
+        wait_until(lambda: handle.job.state is JobState.RUNNING)
+        _ = handle.cancel()
+        with pytest.raises(JobCancelledError):
+            _ = handle.result(5)
+    assert handle.job.state is JobState.CANCELLED
+    assert handle.job.failure is not None
+    assert handle.job.failure.message == "connection lost"
+
+
+@pytest.mark.parametrize(("interval_seconds", "saved_steps"), [(0.0, [1, 2, 3]), (1000.0, [])])
+def test_progress_is_stored_once_per_interval_but_always_published(
+    interval_seconds: float, saved_steps: list[int]
+) -> None:
+    saved: list[int] = []
+    published: list[int] = []
+
+    class RecordingStore(MemoryJobStore):
+        def update(self, job: Job) -> None:
+            if job.state is JobState.RUNNING and job.progress.completed not in (0, *saved):
+                saved.append(job.progress.completed)
+            super().update(job)
+
+    def run(payload: int, context: JobContext[int, None]) -> int:
+        for step in range(payload):
+            context.report_progress(step + 1, payload)
+        return payload
+
+    def note(event: JobEvent) -> None:
+        if event.kind is JobEventKind.PROGRESSED:
+            published.append(event.job.progress.completed)
+
+    task: CallTask = CallTask("counting", run)
+    with JobQueue(RecordingStore(), progress_save_interval_seconds=interval_seconds) as queue:
+        queue.register(task)
+        _ = queue.subscribe(note)
+        assert queue.submit(task, 3).result(5) == 3
+        assert queue.wait_until_idle(5)
+    assert saved == saved_steps
+    assert published == [1, 2, 3]
+
+
+def test_a_changed_priority_of_a_running_job_outlives_its_run(store: JobStore) -> None:
+    task: StepTask = StepTask(is_proceeding=False)
+    with JobQueue(store) as queue:
+        queue.register(task)
+        handle: JobHandle[int] = queue.submit(task, 1)
+        wait_until(lambda: handle.job.state is JobState.RUNNING)
+        _ = queue.set_priority(handle.job_id, 7)
+        task.allow(None)
+        _ = handle.result(5)
+        assert handle.job.priority == 7
+
+
+def test_a_closed_subscription_receives_nothing_more(store: JobStore) -> None:
+    received: list[JobEvent] = []
+    task: StepTask = StepTask()
+    with JobQueue(store) as queue:
+        queue.register(task)
+        with queue.subscribe(received.append):
+            _ = queue.submit(task, 1).result(5)
+            assert queue.wait_until_idle(5)
+        count: int = len(received)
+        assert count > 0
+        _ = queue.submit(task, 1).result(5)
+        assert queue.wait_until_idle(5)
+    assert len(received) == count

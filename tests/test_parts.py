@@ -8,6 +8,7 @@ from python_queue import (
     PydanticSerializer,
     RetryPolicy,
     StandardJsonSerializer,
+    Subscription,
 )
 
 
@@ -97,3 +98,19 @@ def test_progress_validates_and_gives_a_fraction() -> None:
     assert JobProgress(completed=3).fraction is None
     with pytest.raises(ValueError):
         _ = JobProgress(completed=5, total=4)
+
+
+def test_retry_policy_reaches_but_never_exceeds_the_limit() -> None:
+    policy: RetryPolicy = RetryPolicy(initial_delay_seconds=2, backoff_factor=2, max_delay_seconds=8)
+    assert [policy.delay_seconds(count) for count in (1, 2, 3, 4)] == [2, 4, 8, 8]
+    assert RetryPolicy(initial_delay_seconds=9, max_delay_seconds=8).delay_seconds(1) == 8
+    assert RetryPolicy(max_delay_seconds=0).delay_seconds(1) == 0
+
+
+def test_subscription_ends_once() -> None:
+    ends: list[None] = []
+    with Subscription(lambda: ends.append(None)) as subscription:
+        assert not subscription.is_closed
+    assert subscription.is_closed
+    subscription.close()
+    assert len(ends) == 1

@@ -17,10 +17,11 @@ from python_queue import (
     StandardJsonSerializer,
     Task,
 )
+from python_queue.jobs import JobId
 from python_queue.web import JobApi
 from python_queue.web.views import JobEventView
 
-from .support import StepTask, wait_until
+from .support import CallTask, StepTask, wait_until
 
 
 class EchoTask(Task[JsonValue, JsonValue, None]):
@@ -212,3 +213,45 @@ def test_a_stopped_queue_refuses_changes(client: TestClient, queue: JobQueue) ->
     assert client.post(f"/queue/jobs/{job_id}/cancel").status_code == 503
     assert client.put(f"/queue/jobs/{job_id}/priority", json={"priority": 1}).status_code == 503
     assert client.get(f"/queue/jobs/{job_id}").json()["state"] == "queued"
+
+
+def test_unknown_jobs_are_not_found(client: TestClient) -> None:
+    for path in ("", "/result"):
+        assert client.get(f"/queue/jobs/unknown{path}").status_code == 404
+    for path in ("cancel", "retry"):
+        assert client.post(f"/queue/jobs/unknown/{path}").status_code == 404
+    assert client.put("/queue/jobs/unknown/priority", json={"priority": 1}).status_code == 404
+
+
+def test_a_stopped_queue_refuses_new_and_retried_jobs(client: TestClient, queue: JobQueue) -> None:
+    job_id: str = queue.submit_encoded("steps", "1", delay_seconds=60).job_id
+    _ = queue.cancel(JobId(job_id))
+    assert queue.stop(5)
+    assert client.post("/queue/jobs", json={"task_name": "steps", "payload": 1}).status_code == 503
+    assert client.post(f"/queue/jobs/{job_id}/retry").status_code == 503
+
+
+def test_changes_that_come_too_late_conflict(client: TestClient, queue: JobQueue) -> None:
+    job_id: str = client.post("/queue/jobs", json={"task_name": "steps", "payload": 1}).json()["job_id"]
+    assert queue.wait_until_idle(5)
+    assert client.put(f"/queue/jobs/{job_id}/priority", json={"priority": 1}).status_code == 409
+    assert client.post(f"/queue/jobs/{job_id}/retry").status_code == 409
+
+
+def test_a_submission_without_options_waits_in_the_middle(client: TestClient) -> None:
+    job = client.post("/queue/jobs", json={"task_name": "steps", "payload": 1}).json()
+    assert (job["priority"], job["label"], job["failure"]) == (0, "", None)
+
+
+def test_a_failed_job_tells_its_error_but_no_result(client: TestClient, queue: JobQueue) -> None:
+    def fail(payload: int, context: JobContext[int, None]) -> int:
+        raise OSError("disk full")
+
+    queue.register(CallTask("failing", fail))
+    job_id: str = queue.submit_encoded("failing", "1").job_id
+    assert queue.wait_until_idle(5)
+    job = client.get(f"/queue/jobs/{job_id}").json()
+    assert job["state"] == "failed"
+    assert job["failure"]["message"] == "disk full"
+    assert job["failure"]["error_type"].endswith("OSError")
+    assert client.get(f"/queue/jobs/{job_id}/result").status_code == 409

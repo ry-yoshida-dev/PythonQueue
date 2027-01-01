@@ -2,7 +2,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -20,14 +20,19 @@ from python_queue import (
     JobQueue,
     JobState,
     JobStore,
+    JsonValue,
     MemoryJobStore,
     QueueLifecycle,
     QueueStoppedError,
     RetryPolicy,
+    Serializer,
+    StandardJsonSerializer,
+    Task,
 )
 from python_queue.execution.job_board import JobBoard
+from python_queue.execution.scheduler import Scheduler
 from python_queue.execution.worker_pool import WorkerPool
-from python_queue.jobs import MAX_DELAY_SECONDS, MAX_PRIORITY
+from python_queue.jobs import MAX_DELAY_SECONDS, MAX_PRIORITY, JobId
 
 from .support import CallTask, StepTask, wait_until
 
@@ -575,3 +580,78 @@ def test_urgent_jobs_of_one_task_interrupt_together(store: JobStore) -> None:
         assert not stopping.acquire(timeout=0.05)
         proceed.set()
         assert [handle.result(5) for handle in high] == [0, 1, 2]
+
+
+def test_the_scheduler_tries_again_after_a_store_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(JobBoard, "STORE_ERROR_RETRY_SECONDS", 0.001)
+
+    class UnstartableStore(FaultyStore):
+        def update(self, job: Job) -> None:
+            if job.state is JobState.RUNNING and self.remaining_failures > 0:
+                self.remaining_failures -= 1
+                raise sqlite3.OperationalError("database is locked")
+            super().update(job)
+
+    task: StepTask = StepTask()
+    with JobQueue(UnstartableStore(2)) as queue:
+        queue.register(task)
+        assert queue.submit(task, 1).result(5) == 1
+    assert task.starts == [1]
+    assert caplog.text.count("Scheduling jobs failed") == 2
+
+
+def test_an_error_deleting_expired_jobs_does_not_stop_the_queue(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(Scheduler, "MIN_PURGE_INTERVAL_SECONDS", 0.01)
+    errors: list[Exception] = [sqlite3.OperationalError("database is locked")]
+
+    class UndeletableStore(MemoryJobStore):
+        def delete(self, job_ids: Collection[JobId]) -> None:
+            if job_ids and errors:
+                raise errors.pop()
+            super().delete(job_ids)
+
+    task: StepTask = StepTask()
+    with JobQueue(UndeletableStore(), retention_seconds=0) as queue:
+        queue.register(task)
+        assert queue.submit(task, 1).result(5) == 1
+        wait_until(lambda: queue.list_jobs() == [])
+    assert errors == []
+    assert "Deleting expired jobs failed" in caplog.text
+
+
+class WriteOnlySerializer(StandardJsonSerializer):
+    def decode(self, text: str) -> JsonValue:
+        raise LookupError("unknown format")
+
+
+class UnreadableTask(Task[JsonValue, JsonValue, None]):
+    """Gives a result its own serializer cannot read."""
+
+    @property
+    def name(self) -> str:
+        return "unreadable"
+
+    @property
+    def payload_serializer(self) -> Serializer[JsonValue]:
+        return StandardJsonSerializer()
+
+    @property
+    def result_serializer(self) -> Serializer[JsonValue]:
+        return WriteOnlySerializer()
+
+    def run(self, payload: JsonValue, context: JobContext[JsonValue, None]) -> JsonValue:
+        return payload
+
+
+def test_an_unreadable_result_reaches_the_waiter(store: JobStore) -> None:
+    task: UnreadableTask = UnreadableTask()
+    with JobQueue(store) as queue:
+        queue.register(task)
+        handle: JobHandle[JsonValue] = queue.submit(task, 1)
+        with pytest.raises(LookupError, match="unknown format"):
+            _ = handle.result(5)
+        assert handle.job.state is JobState.SUCCEEDED
